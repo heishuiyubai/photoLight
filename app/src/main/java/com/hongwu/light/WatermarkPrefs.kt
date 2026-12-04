@@ -53,6 +53,9 @@ object WatermarkPrefs {
     /** 自定义字体展示名称的键 */
     private const val KEY_FONT_NAME = "custom_font_name"
 
+    /** 是否按原图分辨率导出的键，默认关闭（导出预览同款 2048 上限图） */
+    private const val KEY_EXPORT_FULL_RES = "export_full_res"
+
     /** 读取"展示拍摄时间"开关，默认关闭以保持原有参数水印 */
     fun loadShowShotTime(context: Context): Boolean =
         prefs(context).getBoolean(KEY_SHOW_SHOT_TIME, false)
@@ -227,6 +230,17 @@ object WatermarkPrefs {
     /** 读取已导入字体的展示名称，未导入时返回 null */
     fun loadFontName(context: Context): String? =
         prefs(context).getString(KEY_FONT_NAME, null)
+
+    /** 读取"原图分辨率导出"开关，默认关闭 */
+    fun loadExportFullRes(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_EXPORT_FULL_RES, false)
+
+    /** 写入"原图分辨率导出"开关 */
+    fun saveExportFullRes(context: Context, enabled: Boolean) {
+        prefs(context).edit()
+            .putBoolean(KEY_EXPORT_FULL_RES, enabled)
+            .apply()
+    }
 
     /** 写入已导入字体的展示名称，传 null 表示清除 */
     fun saveFontName(context: Context, name: String?) {

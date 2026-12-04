@@ -87,7 +87,7 @@ fun PhotoFrameApp(viewModel: PhotoFrameViewModel = viewModel()) {
     uiState.messageResId?.let { resId ->
         LaunchedEffect(resId) {
             val text = if (uiState.messageArgs.isNotEmpty()) {
-                context.getString(resId, *uiState.messageArgs)  // 格式化提示（如"已保存到相册（PNG）"）
+                context.getString(resId, *uiState.messageArgs.toTypedArray())  // 格式化提示（如"已保存到相册（PNG）"）
             } else {
                 context.getString(resId)  // 无参数提示
             }
@@ -415,20 +415,33 @@ private fun FrameContent(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // 导出格式选择行：PNG（无损）/ JPG（压缩，体积小）
+                // 导出格式选择行：PNG（无损）/ JPG（压缩，体积小）+ 原图分辨率开关（窄屏可横向滚动）
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(stringResource(R.string.label_export_format), fontSize = 14.sp)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    ExportFormat.entries.forEach { format ->
-                        val selected = uiState.exportFormat == format  // 是否为当前选中格式
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState())
+                    ) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        ExportFormat.entries.forEach { format ->
+                            val selected = uiState.exportFormat == format  // 是否为当前选中格式
+                            FilterChip(
+                                selected = selected,
+                                onClick = { viewModel.onExportFormatChanged(format) },  // 切换导出格式
+                                label = { Text(format.label, fontSize = 13.sp) },
+                                modifier = Modifier.padding(end = 8.dp)
+                            )
+                        }
+                        // 原图分辨率导出：开启后保存时按原图（上限 4096）重新合成，不受预览 2048 限制
                         FilterChip(
-                            selected = selected,
-                            onClick = { viewModel.onExportFormatChanged(format) },  // 切换导出格式
-                            label = { Text(format.label, fontSize = 13.sp) },
-                            modifier = Modifier.padding(end = 8.dp)
+                            selected = uiState.exportFullRes,
+                            onClick = { viewModel.onExportFullResChanged(!uiState.exportFullRes) },
+                            label = { Text(stringResource(R.string.label_export_full_res), fontSize = 13.sp) }
                         )
                     }
                 }

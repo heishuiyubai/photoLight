@@ -66,12 +66,14 @@ data class FrameUiState(
     val customFontPath: String? = null,       // 已导入字体的私有文件路径
     val bgAlpha: Float = DEFAULT_BG_ALPHA.toFloat(),  // 背景透明度 (0-255)
     val mainScale: Float = DEFAULT_MAIN_SCALE,        // 主体图大小 (0.5-1.0)
-    val rotation: Int = 0,                    // 图片旋转角度（90 的倍数）
+    val rotation: Int = 0,                    // 尚未烘焙进原图的旋转角度（烘焙成功后为 0，渲染时仅此角度生效）
+    val totalRotation: Int = 0,               // 相对原始解码图的累计旋转角度（原分辨率导出时对新鲜解码应用）
     val renderedScale: Float = DEFAULT_MAIN_SCALE,    // 当前 frameBitmap 实际渲染时对应的 mainScale
     val exportFormat: ExportFormat = ExportFormat.JPG,  // 导出图片格式规则（PNG/JPG）
+    val exportFullRes: Boolean = false,       // 是否按原图分辨率导出（保存时全分辨率重新合成）
     val isLoading: Boolean = false,           // 是否正在加载/保存
     val messageResId: Int? = null,            // 一次性提示消息的字符串资源 ID
-    val messageArgs: Array<String> = emptyArray()  // 提示消息的格式化参数（如格式名称）
+    val messageArgs: List<String> = emptyList()  // 提示消息的格式化参数（如格式名称）。用 List 而非 Array：data class 对数组按引用比较，会让 StateFlow 的相等性判断失真
 )
 
 /**
@@ -88,54 +90,91 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     private var exifInfo: ShotInfo = ShotInfo()  // 缓存的 EXIF 信息，切换风格时无需重新读取
     private var customTypeface: Typeface? = null  // 已导入字体对应的 Typeface，null 表示系统字体
 
-    init {
-        // 启动时恢复上次选择的自定义保存目录
-        loadSaveLocation()
-        // 启动时恢复水印相关设置（拍摄时间开关、日期文案）
-        val app = getApplication<Application>()
-        _uiState.update {
-            it.copy(
-                showShotTime = WatermarkPrefs.loadShowShotTime(app),  // 拍摄时间开关
-                dayCountEnabled = WatermarkPrefs.loadDayCountEnabled(app),  // 日期文案开关
-                captionPresets = List(WatermarkPrefs.CAPTION_PRESET_COUNT) { i ->  // 逐套读取配置
-                    CaptionPreset(
-                        start = WatermarkPrefs.loadDayCountStart(app, i),  // 起始日期
-                        text = WatermarkPrefs.loadDayCountText(app, i),  // 文案模板
-                        italic = WatermarkPrefs.loadCaptionItalic(app, i),  // 斜体
-                        bold = WatermarkPrefs.loadCaptionBold(app, i),  // 加粗
-                        sizeScale = WatermarkPrefs.loadCaptionSize(app, i),  // 字号倍数
-                        yearMonthDay = WatermarkPrefs.loadCaptionYmd(app, i),  // 年月日格式
-                        name = WatermarkPrefs.loadCaptionName(app, i)  // 配置别名
-                    )
-                },
-                captionPresetIndex = WatermarkPrefs.loadDayCountActive(app),  // 上次选中的配置
-                unifyStyleEnabled = WatermarkPrefs.loadUnifyEnabled(app),  // 统一风格开关
-                unifyStyles = WatermarkPrefs.loadUnifyStyles(app)  // 生效风格集合（名称转枚举）
-                    .mapNotNull { name -> FrameStyle.entries.firstOrNull { it.name == name } }
-                    .toSet()
-            )
-        }
-        // 启动时恢复已导入的字体
-        loadSavedFont()
-    }
+    /** 启动期偏好/字体恢复任务（IO 线程）：选图前 join 等待完成，避免按默认设置渲染首帧 */
+    private var restoreJob: Job? = null
 
-    // 读取保存位置设置并刷新界面展示文本
-    private fun loadSaveLocation() {
-        val app = getApplication<Application>()
-        val uri = SaveLocationPrefs.loadTreeUri(app)  // 已保存的自定义目录
-        _uiState.update {
-            it.copy(
-                saveTreeUri = uri,  // 目录 Uri
-                saveDirLabel = uri?.let { u -> describeTreeUri(app, u) } ?: "",  // 可读路径
-                saveDirGranted = uri?.let { u -> SaveLocationPrefs.hasPermission(app, u) } ?: true  // 授权状态
-            )
+    /**
+     * 正在导出的位图：保存期间 scheduleRecycle 跳过它，
+     * 避免用户在压缩过程中改动参数触发重渲染、把仍在写入的位图回收导致崩溃
+     */
+    private var savingBitmap: Bitmap? = null
+
+    init {
+        // 偏好读取、字体解析、SAF 授权查询都是磁盘/ binder IO，
+        // 放到 IO 线程执行，避免拖慢首帧（冷启动卡顿）
+        restoreJob = viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            // 保存位置
+            val treeUri = SaveLocationPrefs.loadTreeUri(app)
+            // 水印与日期文案设置
+            val showShotTime = WatermarkPrefs.loadShowShotTime(app)
+            val dayCountEnabled = WatermarkPrefs.loadDayCountEnabled(app)
+            val presets = List(WatermarkPrefs.CAPTION_PRESET_COUNT) { i ->
+                CaptionPreset(
+                    start = WatermarkPrefs.loadDayCountStart(app, i),
+                    text = WatermarkPrefs.loadDayCountText(app, i),
+                    italic = WatermarkPrefs.loadCaptionItalic(app, i),
+                    bold = WatermarkPrefs.loadCaptionBold(app, i),
+                    sizeScale = WatermarkPrefs.loadCaptionSize(app, i),
+                    yearMonthDay = WatermarkPrefs.loadCaptionYmd(app, i),
+                    name = WatermarkPrefs.loadCaptionName(app, i)
+                )
+            }
+            val activePreset = WatermarkPrefs.loadDayCountActive(app)
+            val unifyEnabled = WatermarkPrefs.loadUnifyEnabled(app)
+            val unifyStyles = WatermarkPrefs.loadUnifyStyles(app)
+                .mapNotNull { name -> FrameStyle.entries.firstOrNull { it.name == name } }
+                .toSet()
+            val fullResExport = WatermarkPrefs.loadExportFullRes(app)
+            // 自定义字体（大字体文件解析可达上百毫秒）
+            val fontPath = WatermarkPrefs.loadFontPath(app)
+            val typeface = FontManager.loadTypeface(fontPath)
+            // 记录存在但加载失败时视为失效，清除偏好避免重复尝试
+            if (fontPath != null && typeface == null) {
+                WatermarkPrefs.saveFontPath(app, null)
+                WatermarkPrefs.saveFontName(app, null)
+            }
+            val fontName = if (typeface != null) WatermarkPrefs.loadFontName(app) else null
+            // 一次性写回全部恢复的状态
+            customTypeface = typeface
+            _uiState.update {
+                it.copy(
+                    saveTreeUri = treeUri,  // 自定义目录
+                    saveDirLabel = treeUri?.let { u -> describeTreeUri(app, u) } ?: "",  // 可读路径
+                    saveDirGranted = treeUri?.let { u -> SaveLocationPrefs.hasPermission(app, u) } ?: true,  // 授权状态
+                    showShotTime = showShotTime,
+                    dayCountEnabled = dayCountEnabled,
+                    captionPresets = presets,
+                    captionPresetIndex = activePreset,
+                    unifyStyleEnabled = unifyEnabled,
+                    unifyStyles = unifyStyles,
+                    exportFullRes = fullResExport,
+                    customFontPath = if (typeface != null) fontPath else null,
+                    customFontName = fontName
+                )
+            }
         }
     }
 
     /** 打开设置页 */
     fun openSettings() {
-        loadSaveLocation()  // 进入前刷新，反映用户在系统里撤销授权等外部变化
+        refreshSaveLocation()  // 进入前刷新，反映用户在系统里撤销授权等外部变化
         _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
+    }
+
+    /** 后台刷新自定义保存目录的展示信息与授权状态 */
+    private fun refreshSaveLocation() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val uri = SaveLocationPrefs.loadTreeUri(app)
+            _uiState.update {
+                it.copy(
+                    saveTreeUri = uri,
+                    saveDirLabel = uri?.let { u -> describeTreeUri(app, u) } ?: "",
+                    saveDirGranted = uri?.let { u -> SaveLocationPrefs.hasPermission(app, u) } ?: true
+                )
+            }
+        }
     }
 
     /** 返回相框页 */
@@ -171,6 +210,9 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
 
+            // 等待启动期偏好/字体恢复完成，避免按默认设置渲染首帧后再返工
+            restoreJob?.join()
+
             // 取消进行中的渲染/防抖任务并等待其结束，避免旧任务继续操作即将回收的位图
             renderJob?.cancelAndJoin()
             inputDebounceJob?.cancel()
@@ -180,9 +222,9 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
             scheduleRecycle(_uiState.value.originalBitmap)
             _uiState.value.styleThumbs.forEach { scheduleRecycle(it.bitmap) }  // 回收旧的各风格缩略图
             // 新图片重置旋转角度与缩略图
-            _uiState.update { it.copy(frameBitmap = null, originalBitmap = null, rotation = 0, styleThumbs = emptyList()) }
+            _uiState.update { it.copy(frameBitmap = null, originalBitmap = null, rotation = 0, totalRotation = 0, styleThumbs = emptyList()) }
 
-            // 在后台线程加载图片
+            // 在后台线程加载图片（预览用 2048 上限）
             val bmp = withContext(Dispatchers.IO) { loadBitmapFromUri(app, uri) }
             if (bmp == null) {
                 _uiState.update { it.copy(isLoading = false, messageResId = R.string.load_failed) }
@@ -194,15 +236,38 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
             _uiState.update { it.copy(originalBitmap = bmp, imageUri = uri) }
 
             // 合成相框并显示（同时生成各风格缩略图）
-            composeAndShow(bmp, resolveWatermark(_uiState.value.style), resolveCaption(), isUnified(_uiState.value.style), customTypeface)
+            composeAndShow(bmp, resolveWatermark(_uiState.value.style), resolveCaption(), isUnified(_uiState.value.style), customTypeface, refreshThumbs = true)
             _uiState.update { it.copy(isLoading = false) }
         }
     }
 
-    /** 顺时针旋转 90° */
+    /**
+     * 顺时针旋转 90°：直接把旋转烘焙进原图缓存（一次性成本），
+     * 后续所有渲染（主图 + 4 张缩略图）不再重复旋转整幅位图
+     */
     fun rotate() {
-        _uiState.update { it.copy(rotation = (it.rotation + 90) % 360) }
-        reRenderFrame()
+        val cur = _uiState.value.originalBitmap ?: return
+        viewModelScope.launch {
+            renderJob?.cancelAndJoin()  // 等当前渲染结束，避免其仍在使用即将被替换的旧原图
+            val rotated = withContext(Dispatchers.IO) { rotateBaked(cur, 90) }
+            // 旋转失败时回退旧方案：仅累加角度，由渲染端逐次旋转
+            if (rotated == null) {
+                _uiState.update { it.copy(rotation = (it.rotation + 90) % 360, totalRotation = (it.totalRotation + 90) % 360) }
+                reRenderFrame(refreshThumbs = true)
+                return@launch
+            }
+            // 替换缓存：rotation 清零（已烘焙），累计角度保留给原分辨率导出使用；
+            // 旧成图先保留显示，等新渲染完成后无缝替换，避免闪烁
+            _uiState.update {
+                it.copy(
+                    originalBitmap = rotated,
+                    rotation = 0,
+                    totalRotation = (it.totalRotation + 90) % 360
+                )
+            }
+            scheduleRecycle(cur)
+            reRenderFrame(refreshThumbs = true)
+        }
     }
 
     fun onBgAlphaChanged(value: Float) {
@@ -227,16 +292,26 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    /** 切换相框风格（渐变 / 白框） */
+    /**
+     * 切换相框风格（渐变 / 白框 / 暗色 / 无框）
+     * 缩略图覆盖全部 4 种风格、与当前选中风格无关，切换时跳过缩略图重渲染（优化：省 4 次离屏合成）
+     */
     fun onStyleChanged(style: FrameStyle) {
         if (_uiState.value.style == style) return  // 重复点击当前风格不做处理
         _uiState.update { it.copy(style = style) }  // 更新选中风格
-        reRenderFrame()  // 按新风格重新合成成图
+        reRenderFrame(refreshThumbs = false)  // 按新风格重新合成成图，缩略图保持不动
     }
 
     /** 切换导出图片格式规则（PNG/JPG） */
     fun onExportFormatChanged(format: ExportFormat) {
         _uiState.update { it.copy(exportFormat = format) }
+    }
+
+    /** 切换"原图分辨率导出"：开启后保存时对原图全分辨率重新合成，画质不再受预览 2048 上限限制 */
+    fun onExportFullResChanged(enabled: Boolean) {
+        if (_uiState.value.exportFullRes == enabled) return  // 状态未变化不处理
+        WatermarkPrefs.saveExportFullRes(getApplication(), enabled)  // 持久化开关
+        _uiState.update { it.copy(exportFullRes = enabled) }  // 更新状态（不影响预览，无需重渲染）
     }
 
     /** 切换"展示拍摄时间"：开启后用拍摄时间替换快门、光圈等参数，需重新合成水印 */
@@ -414,34 +489,64 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         reRenderFrame()  // 字体变化后重新合成
     }
 
-    /** 启动时恢复已导入的字体；文件丢失或损坏时清理失效记录 */
-    private fun loadSavedFont() {
-        val app = getApplication<Application>()
-        val path = WatermarkPrefs.loadFontPath(app)  // 上次保存的字体路径
-        val typeface = FontManager.loadTypeface(path)  // 尝试加载字体
-        // 记录存在但加载失败时视为失效，清除偏好避免重复尝试
-        if (path != null && typeface == null) {
-            WatermarkPrefs.saveFontPath(app, null)
-            WatermarkPrefs.saveFontName(app, null)
-        }
-        customTypeface = typeface
-        _uiState.update {
-            it.copy(
-                customFontPath = if (typeface != null) path else null,  // 仅加载成功时展示路径
-                customFontName = if (typeface != null) WatermarkPrefs.loadFontName(app) else null  // 仅加载成功时展示名称
-            )
-        }
-    }
-
-    /** 保存当前预览的相框图到相册或自定义目录 */
+    /**
+     * 保存当前预览的相框图到相册或自定义目录
+     * 开启"原图分辨率导出"时对 imageUri 全分辨率重新解码并按当前参数重新合成；
+     * 解码或合成失败（内存不足等）时自动回退为当前预览图，保证保存总能完成
+     */
     fun save() {
-        val frame = _uiState.value.frameBitmap ?: return
-        val format = _uiState.value.exportFormat  // 用户所选的导出格式
-        val treeUri = _uiState.value.saveTreeUri  // 自定义目录，为 null 时保存到系统相册
+        val state = _uiState.value
+        val preview = state.frameBitmap ?: return
+        if (preview.isRecycled) return  // 极端时序下位图已被回收，直接忽略本次保存
+        val format = state.exportFormat  // 用户所选的导出格式
+        val treeUri = state.saveTreeUri  // 自定义目录，为 null 时保存到系统相册
+        val wantFullRes = state.exportFullRes && state.imageUri != null && state.originalBitmap != null
         val app = getApplication<Application>()
+        savingBitmap = preview  // 标记正在导出，期间禁止延迟回收预览图
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
-            val success = withContext(Dispatchers.IO) { saveComposedImage(app, frame, format, treeUri) }
+
+            // 实际写入的位图：默认用预览图；全分辨率导出时替换为临时合成图（保存后立刻回收）
+            var exportBmp = preview
+            var tempExport = false
+            if (wantFullRes) {
+                val uri = state.imageUri!!
+                val full = withContext(Dispatchers.IO) { loadBitmapFromUri(app, uri, EXPORT_TARGET_SIZE, capToTarget = true) }
+                if (full != null) {
+                    // 按当前参数重新合成：水印/文案现场重算，避免与保存瞬间的最新状态不一致；
+                    // 累计旋转角度直接交给渲染端处理（全分辨率下只做一次旋转）
+                    val composed = try {
+                        withContext(Dispatchers.IO) {
+                            createFrame(
+                                source = full,
+                                watermarkLines = resolveWatermark(state.style),
+                                style = state.style,
+                                bgAlpha = state.bgAlpha.toInt(),
+                                mainScale = state.mainScale,
+                                rotation = state.totalRotation,
+                                caption = resolveCaption(),
+                                unifyWatermark = isUnified(state.style),
+                                customTypeface = customTypeface
+                            )
+                        }
+                    } catch (e: Throwable) {  // 含 OutOfMemoryError：大图合成失败回退预览图
+                        null
+                    }
+                    full.recycle()
+                    if (composed != null && !composed.isRecycled) {
+                        exportBmp = composed
+                        tempExport = true
+                    }
+                }
+            }
+
+            val success = withContext(Dispatchers.IO) { saveComposedImage(app, exportBmp, format, treeUri) }
+
+            // 临时导出图 Compose 从未绘制过，无需延迟直接回收
+            if (tempExport) exportBmp.recycle()
+            // 导出结束解除保护；若预览图已被新渲染替换，补一次延迟回收
+            savingBitmap = null
+            if (_uiState.value.frameBitmap !== preview) scheduleRecycle(preview)
             _uiState.update {
                 it.copy(
                     isLoading = false,
@@ -451,7 +556,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                         treeUri != null -> R.string.save_failed_custom
                         else -> R.string.save_failed
                     },
-                    messageArgs = if (success) arrayOf(format.label) else emptyArray()  // 成功时提示携带格式名
+                    messageArgs = if (success) listOf(format.label) else emptyList()  // 成功时提示携带格式名
                 )
             }
         }
@@ -459,15 +564,16 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
 
     /** 提示消息展示后清除，避免重组时重复弹出 */
     fun onMessageShown() {
-        _uiState.update { it.copy(messageResId = null, messageArgs = emptyArray()) }
+        _uiState.update { it.copy(messageResId = null, messageArgs = emptyList()) }
     }
 
     // 重新渲染相框（透明度、大小、旋转、风格或水印变化时调用）
-    private fun reRenderFrame() {
+    // refreshThumbs=false 时跳过风格预览条重算（仅切换风格的场景成立：缩略图与选中风格无关）
+    private fun reRenderFrame(refreshThumbs: Boolean = true) {
         val b = _uiState.value.originalBitmap ?: return
         renderJob?.cancel()  // 取消进行中的渲染，保证只有最新一次渲染的结果生效
         renderJob = viewModelScope.launch {
-            composeAndShow(b, resolveWatermark(_uiState.value.style), resolveCaption(), isUnified(_uiState.value.style), customTypeface)
+            composeAndShow(b, resolveWatermark(_uiState.value.style), resolveCaption(), isUnified(_uiState.value.style), customTypeface, refreshThumbs)
         }
     }
 
@@ -506,7 +612,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
 
     // 合成相框并更新预览
     // 注意：这里不设置 isLoading，保持旧图继续显示，等新图渲染完无缝替换，避免闪烁
-    private suspend fun composeAndShow(b: Bitmap, wmLines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?) {
+    // refreshThumbs=false 时跳过风格缩略图重算（仅切换风格时传入，缩略图不依赖选中风格）
+    private suspend fun composeAndShow(b: Bitmap, wmLines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, refreshThumbs: Boolean) {
         val state = _uiState.value
         val composed = withContext(Dispatchers.IO) {
             createFrame(b, wmLines, state.style, state.bgAlpha.toInt(), state.mainScale, state.rotation, caption, unifyWatermark, customTypeface)
@@ -527,8 +634,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
             )
         }
         scheduleRecycle(oldFrame)
-        // 成图完成后同步刷新风格预览条，保证缩略图与当前参数一致
-        renderStyleThumbs(b)
+        // 参数（水印/透明度/旋转等）变化时同步刷新风格预览条；仅切换风格时跳过
+        if (refreshThumbs) renderStyleThumbs(b)
     }
 
     // 生成各风格的小尺寸预览图：先缩小原图再走同一套渲染逻辑，成本很低
@@ -567,21 +674,33 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         oldThumbs.forEach { scheduleRecycle(it.bitmap) }  // 延迟回收旧缩略图
     }
 
+    // 旋转烘焙：把指定角度直接应用到原图缓存，失败（含 OOM）时返回 null 由调用方回退
+    private fun rotateBaked(source: Bitmap, degrees: Int): Bitmap? = try {
+        rotateBitmap(source, degrees)
+    } catch (e: Throwable) {
+        null
+    }
+
     // 延迟回收旧位图：旧位图可能仍在当前帧被 Compose 绘制，
-    // 立即回收会触发 "trying to use a recycled bitmap"，等重组切换到新图后再回收
+    // 立即回收会触发 "trying to use a recycled bitmap"，等重组切换到新图后再回收。
+    // 正在保存的位图跳过回收，压缩写入完成后由 save() 统一处理
     private fun scheduleRecycle(bitmap: Bitmap?) {
         if (bitmap == null || bitmap.isRecycled) return
+        if (bitmap === savingBitmap) return
         viewModelScope.launch {
             delay(RECYCLE_DELAY_MS)
+            // 等待期间用户可能点了保存，回收前再次确认未被导出引用
+            if (bitmap === savingBitmap) return@launch
             bitmap.recycle()
         }
     }
 
     override fun onCleared() {
         super.onCleared()
-        // ViewModel 销毁时释放位图内存
+        // ViewModel 销毁时释放位图内存（正在导出的位图由 save() 协程结束时回收，
+        // 且 viewModelScope 已取消，不会执行到那里——此场景下随进程/GC 正常释放）
         _uiState.value.originalBitmap?.recycle()
-        _uiState.value.frameBitmap?.recycle()
+        if (savingBitmap !== _uiState.value.frameBitmap) _uiState.value.frameBitmap?.recycle()
         _uiState.value.styleThumbs.forEach { it.bitmap.recycle() }  // 释放各风格缩略图
     }
 }

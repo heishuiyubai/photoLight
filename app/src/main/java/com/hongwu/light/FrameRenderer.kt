@@ -354,7 +354,7 @@ fun createGradientFrame(source: Bitmap, watermarkLines: List<String>, bgAlpha: I
  * @param source 原始 Bitmap
  * @param degrees 旋转角度
  */
-private fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
+internal fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
     val matrix = Matrix()
     matrix.postRotate(degrees.toFloat())  // 设置旋转角度
     return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
