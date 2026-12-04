@@ -210,39 +210,15 @@ fun PhotoFrameApp(viewModel: PhotoFrameViewModel = viewModel()) {
             // 设置页与相框页共用同一个 Scaffold，按当前页面切换内容
             when (uiState.screen) {
                 AppScreen.SETTINGS -> SettingsContent(
-                    label = uiState.saveDirLabel,
-                    treeUri = uiState.saveTreeUri,
-                    granted = uiState.saveDirGranted,
-                    showShotTime = uiState.showShotTime,
-                    onShowShotTimeChanged = viewModel::onShowShotTimeChanged,
-                    dayCountEnabled = uiState.dayCountEnabled,
-                    captionPreview = uiState.captionPreview,
-                    captionPresets = uiState.captionPresets,
-                    captionPresetIndex = uiState.captionPresetIndex,
-                    onCaptionPresetSelected = viewModel::onCaptionPresetSelected,
-                    onCaptionPresetNameChanged = viewModel::onCaptionPresetNameChanged,
-                    onDayCountEnabledChanged = viewModel::onDayCountEnabledChanged,
-                    onDayCountStartChanged = viewModel::onDayCountStartChanged,
-                    onDayCountTextChanged = viewModel::onDayCountTextChanged,
-                    onCaptionItalicChanged = viewModel::onCaptionItalicChanged,
-                    onCaptionBoldChanged = viewModel::onCaptionBoldChanged,
-                    onCaptionSizeChanged = viewModel::onCaptionSizeChanged,
-                    onCaptionSizeChangeFinished = viewModel::onCaptionSizeChangeFinished,
-                    onCaptionYmdChanged = viewModel::onCaptionYmdChanged,
-                    unifyStyleEnabled = uiState.unifyStyleEnabled,
-                    unifyStyles = uiState.unifyStyles,
-                    onUnifyStyleEnabledChanged = viewModel::onUnifyStyleEnabledChanged,
-                    onUnifyStyleToggled = viewModel::onUnifyStyleToggled,
-                    customFontName = uiState.customFontName,
+                    uiState = uiState,
+                    viewModel = viewModel,
                     onPickFont = {
                         // 打开系统文件选择器，允许选择 ttf/otf 字体
                         fontPickerLauncher.launch(
                             arrayOf("font/*", "application/x-font-ttf", "application/vnd.ms-opentype", "application/octet-stream")
                         )
                     },
-                    onResetFont = viewModel::onResetFont,
                     onPickDir = { dirPickerLauncher.launch(null) },  // 不预设起始目录
-                    onReset = viewModel::onResetSaveDir,
                     modifier = Modifier.fillMaxSize()
                 )
                 AppScreen.FRAME -> FrameContent(
@@ -471,331 +447,32 @@ private fun FrameContent(
     }
 }
 
-/** 设置页：水印展示选项（拍摄时间 / 日期文案）+ 自定义保存位置 */
+/**
+ * 设置页：按分区拆分为水印（含日期文案与统一风格）、字体、保存位置三个子组件。
+ * 参数收敛为 uiState + viewModel + 两个文件目录选择回调（启动器只在顶层可持有），
+ * 新增设置项时只需改动对应分区子组件，不再牵动一长串参数签名
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsContent(
-    label: String,
-    treeUri: Uri?,
-    granted: Boolean,
-    showShotTime: Boolean,
-    onShowShotTimeChanged: (Boolean) -> Unit,
-    dayCountEnabled: Boolean,
-    captionPreview: String?,
-    captionPresets: List<CaptionPreset>,
-    captionPresetIndex: Int,
-    onCaptionPresetSelected: (Int) -> Unit,
-    onCaptionPresetNameChanged: (String) -> Unit,
-    onDayCountEnabledChanged: (Boolean) -> Unit,
-    onDayCountStartChanged: (Long) -> Unit,
-    onDayCountTextChanged: (String) -> Unit,
-    onCaptionItalicChanged: (Boolean) -> Unit,
-    onCaptionBoldChanged: (Boolean) -> Unit,
-    onCaptionSizeChanged: (Float) -> Unit,
-    onCaptionSizeChangeFinished: () -> Unit,
-    onCaptionYmdChanged: (Boolean) -> Unit,
-    unifyStyleEnabled: Boolean,
-    unifyStyles: Set<FrameStyle>,
-    onUnifyStyleEnabledChanged: (Boolean) -> Unit,
-    onUnifyStyleToggled: (FrameStyle, Boolean) -> Unit,
-    customFontName: String?,
+    uiState: FrameUiState,
+    viewModel: PhotoFrameViewModel,
     onPickFont: () -> Unit,
-    onResetFont: () -> Unit,
     onPickDir: () -> Unit,
-    onReset: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // 日期选择弹窗开关
-    var showDatePicker by remember { mutableStateOf(false) }
-    // 当前选中的日期文案配置：下方所有编辑项都作用于它
-    val captionPreset = captionPresets[captionPresetIndex]
-    // 起始日期展示文本：未设置时显示占位提示
-    val startDateLabel = captionPreset.start
-        ?.let { LocalDate.ofEpochDay(it).format(DateTimeFormatter.ISO_LOCAL_DATE) }
-        ?: stringResource(R.string.day_count_start_unset)
-
     Column(
         modifier = modifier
             .verticalScroll(rememberScrollState())  // 内容较多时允许滚动
             .padding(16.dp)
     ) {
-        // ===== 水印分区 =====
-        Text(
-            text = stringResource(R.string.settings_watermark_title),
-            style = MaterialTheme.typography.titleMedium
-        )
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // 展示拍摄时间开关：开启后用拍摄时间替换拍摄参数
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            // 左侧标题与说明
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.settings_show_shot_time),
-                    fontSize = 16.sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = stringResource(R.string.settings_show_shot_time_hint),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            // 右侧开关
-            Switch(
-                checked = showShotTime,
-                onCheckedChange = onShowShotTimeChanged
-            )
-        }
+        WatermarkSettingsSection(uiState = uiState, viewModel = viewModel)
 
         Spacer(modifier = Modifier.height(16.dp))
-        HorizontalDivider()  // 水印分区内部细分隔线
-        Spacer(modifier = Modifier.height(16.dp))
+        HorizontalDivider()  // 分区之间的分隔线
+        Spacer(modifier = Modifier.height(20.dp))
 
-        // 日期文案开关：开启后用"拍摄时间 − 起始时间"的天数生成文案，并占用参数行
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            // 左侧标题与说明
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.settings_day_count),
-                    fontSize = 16.sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = stringResource(R.string.settings_day_count_hint),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            // 右侧开关
-            Switch(
-                checked = dayCountEnabled,
-                onCheckedChange = onDayCountEnabledChanged
-            )
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // 配置选择：三套日期文案各自独立，点击切换后立即应用到成图
-        Text(
-            text = stringResource(R.string.label_caption_preset),
-            fontSize = 14.sp
-        )
-        Spacer(modifier = Modifier.height(8.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.horizontalScroll(rememberScrollState())  // 别名较长时可横向滑动
-        ) {
-            repeat(captionPresets.size) { i ->
-                FilterChip(
-                    selected = i == captionPresetIndex,  // 是否为当前生效配置
-                    onClick = { onCaptionPresetSelected(i) },  // 切换配置
-                    label = {
-                        // 有别名时优先显示别名，未命名时回退为"配置 N"
-                        Text(
-                            captionPresets[i].name.trim().ifBlank {
-                                stringResource(R.string.caption_preset_name, i + 1)
-                            },
-                            fontSize = 13.sp
-                        )
-                    },
-                    enabled = dayCountEnabled,  // 日期文案未启用时不可切换
-                    modifier = Modifier.padding(end = 8.dp)
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(4.dp))
-
-        // 配置别名：显示在切换按钮上，便于区分不同用途
-        OutlinedTextField(
-            value = captionPreset.name,
-            onValueChange = onCaptionPresetNameChanged,
-            label = { Text(stringResource(R.string.label_caption_preset_name)) },
-            supportingText = { Text(stringResource(R.string.settings_caption_preset_name_hint), fontSize = 12.sp) },
-            singleLine = true,
-            enabled = dayCountEnabled,  // 未启用日期文案时不可编辑
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // 起始日期：点击打开系统日期选择器
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                text = stringResource(R.string.label_day_count_start),
-                fontSize = 14.sp,
-                modifier = Modifier.weight(1f)
-            )
-            TextButton(
-                onClick = { showDatePicker = true },
-                enabled = dayCountEnabled  // 未启用时不可选
-            ) {
-                Text(startDateLabel, fontSize = 15.sp)
-            }
-        }
-
-        // 文案模板输入：{0} 会被替换为天数
-        OutlinedTextField(
-            value = captionPreset.text,
-            onValueChange = onDayCountTextChanged,
-            label = { Text(stringResource(R.string.label_day_count_text)) },
-            supportingText = { Text(stringResource(R.string.settings_day_count_text_hint), fontSize = 12.sp) },
-            singleLine = true,
-            enabled = dayCountEnabled,  // 未启用时不可编辑
-            modifier = Modifier.fillMaxWidth()
-        )
-
-        // 年月日格式开关：开启后 {0} 替换为 X年X个月X天，按需省略高位单位
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            // 左侧标题与说明
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.label_caption_ymd),
-                    fontSize = 16.sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = stringResource(R.string.settings_caption_ymd_hint),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            // 右侧开关：仅对当前配置生效
-            Switch(
-                checked = captionPreset.yearMonthDay,
-                onCheckedChange = onCaptionYmdChanged,
-                enabled = dayCountEnabled  // 未启用日期文案时不可切换
-            )
-        }
-
-        // 当前文案实时预览：开关/模板/起始时间变化后可直接确认最终文本
-        if (dayCountEnabled) {
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = captionPreview
-                    ?.let { stringResource(R.string.label_caption_preview, it) }  // 已有文案时展示结果
-                    ?: stringResource(R.string.caption_preview_unavailable),  // 无法生成时说明原因
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-
-        // 字体格式：斜体 / 加粗
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                text = stringResource(R.string.label_caption_style),
-                fontSize = 14.sp,
-                modifier = Modifier.weight(1f)
-            )
-            FilterChip(
-                selected = captionPreset.italic,
-                onClick = { onCaptionItalicChanged(!captionPreset.italic) },  // 切换斜体
-                label = { Text(stringResource(R.string.label_italic), fontSize = 13.sp) },
-                enabled = dayCountEnabled,
-                modifier = Modifier.padding(end = 8.dp)
-            )
-            FilterChip(
-                selected = captionPreset.bold,
-                onClick = { onCaptionBoldChanged(!captionPreset.bold) },  // 切换加粗
-                label = { Text(stringResource(R.string.label_bold), fontSize = 13.sp) },
-                enabled = dayCountEnabled
-            )
-        }
-
-        // 字号：相对风格默认字号的倍数
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(stringResource(R.string.label_caption_size), fontSize = 14.sp)
-            Spacer(modifier = Modifier.width(8.dp))
-            Slider(
-                value = captionPreset.sizeScale,
-                onValueChange = onCaptionSizeChanged,  // 拖动实时更新百分比
-                onValueChangeFinished = onCaptionSizeChangeFinished,  // 松手后重新渲染
-                valueRange = 0.5f..1.5f,  // 50% - 150%
-                enabled = dayCountEnabled,
-                modifier = Modifier.weight(1f)
-            )
-            Text("${(captionPreset.sizeScale * 100).toInt()}%", fontSize = 12.sp)
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-        HorizontalDivider()  // 日期文案与统一风格之间的分隔线
-        Spacer(modifier = Modifier.height(16.dp))
-
-        // 统一水印文字风格：开启后各水印行使用相同的字体格式、字间距与透明度
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            // 左侧标题与说明
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.settings_unify_style),
-                    fontSize = 16.sp
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = stringResource(R.string.settings_unify_style_hint),
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            // 右侧开关
-            Switch(
-                checked = unifyStyleEnabled,
-                onCheckedChange = onUnifyStyleEnabledChanged
-            )
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        // 生效的相框风格：可多选，未勾选的风格保持原有主次排版
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                text = stringResource(R.string.label_unify_apply),
-                fontSize = 14.sp
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            FrameStyle.entries.forEach { style ->
-                val selected = style in unifyStyles  // 该风格是否已勾选
-                FilterChip(
-                    selected = selected,
-                    onClick = { onUnifyStyleToggled(style, !selected) },  // 切换该风格
-                    label = { Text(style.label, fontSize = 13.sp) },
-                    enabled = unifyStyleEnabled,
-                    modifier = Modifier.padding(end = 8.dp)
-                )
-            }
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-        HorizontalDivider()  // 统一风格与字体之间的分隔线
-        Spacer(modifier = Modifier.height(16.dp))
-
-        // 自定义字体：导入 ttf/otf 后应用于全部水印文字
+        // ===== 字体分区 =====
         Text(
             text = stringResource(R.string.settings_font_title),
             style = MaterialTheme.typography.titleMedium
@@ -804,7 +481,7 @@ private fun SettingsContent(
         Text(stringResource(R.string.label_current_font), fontSize = 14.sp)
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = customFontName ?: stringResource(R.string.font_default),  // 未导入时显示系统默认
+            text = uiState.customFontName ?: stringResource(R.string.font_default),  // 未导入时显示系统默认
             fontSize = 16.sp,
             style = MaterialTheme.typography.bodyLarge
         )
@@ -819,92 +496,394 @@ private fun SettingsContent(
             Button(onClick = onPickFont) {
                 Text(stringResource(R.string.action_import_font))
             }
-            if (customFontName != null) {
+            if (uiState.customFontName != null) {
                 Spacer(modifier = Modifier.width(12.dp))
-                TextButton(onClick = onResetFont) {
+                TextButton(onClick = viewModel::onResetFont) {
                     Text(stringResource(R.string.action_reset_font))
                 }
             }
         }
 
-        // 日期选择弹窗
-        if (showDatePicker) {
-            val pickerState = rememberDatePickerState(
-                initialSelectedDateMillis = captionPreset.start?.times(86_400_000L)  // epochDay 转毫秒，未设置时为空
-            )
-            DatePickerDialog(
-                onDismissRequest = { showDatePicker = false },
-                confirmButton = {
-                    TextButton(onClick = {
-                        // 选中的毫秒为 UTC 零点，整除得到 epochDay
-                        pickerState.selectedDateMillis?.let { onDayCountStartChanged(it / 86_400_000L) }
-                        showDatePicker = false
-                    }) { Text(stringResource(R.string.action_ok)) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showDatePicker = false }) {
-                        Text(stringResource(R.string.action_cancel))
-                    }
-                }
-            ) {
-                DatePicker(state = pickerState)
-            }
-        }
-
         Spacer(modifier = Modifier.height(20.dp))
-        HorizontalDivider()  // 分区之间的分隔线
+        HorizontalDivider()
         Spacer(modifier = Modifier.height(20.dp))
 
-        // ===== 保存位置分区 =====
-        Text(
-            text = stringResource(R.string.settings_save_location_title),
-            style = MaterialTheme.typography.titleMedium
+        SaveLocationSettingsSection(
+            uiState = uiState,
+            viewModel = viewModel,
+            onPickDir = onPickDir
         )
-        Spacer(modifier = Modifier.height(16.dp))
+    }
+}
 
-        // 当前保存位置
-        Text(stringResource(R.string.label_save_location), fontSize = 14.sp)
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = if (treeUri == null) stringResource(R.string.save_location_default) else label,
-            fontSize = 16.sp,
-            style = MaterialTheme.typography.bodyLarge
-        )
+/**
+ * 设置页·水印分区：拍摄时间开关、日期文案（三套配置 + 字体格式 + 实时预览）、统一文字风格。
+ * 数据与回调都直接取自 uiState / viewModel，不再逐项透传参数
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun WatermarkSettingsSection(uiState: FrameUiState, viewModel: PhotoFrameViewModel) {
+    // 日期选择弹窗开关
+    var showDatePicker by remember { mutableStateOf(false) }
+    // 当前选中的日期文案配置：下方所有编辑项都作用于它
+    val captionPreset = uiState.captionPresets[uiState.captionPresetIndex]
+    // 起始日期展示文本：未设置时显示占位提示
+    val startDateLabel = captionPreset.start
+        ?.let { LocalDate.ofEpochDay(it).format(DateTimeFormatter.ISO_LOCAL_DATE) }
+        ?: stringResource(R.string.day_count_start_unset)
 
-        // 授权被系统撤销时提示重新选择
-        if (treeUri != null && !granted) {
-            Spacer(modifier = Modifier.height(6.dp))
+    // ===== 水印分区 =====
+    Text(
+        text = stringResource(R.string.settings_watermark_title),
+        style = MaterialTheme.typography.titleMedium
+    )
+    Spacer(modifier = Modifier.height(12.dp))
+
+    // 展示拍摄时间开关：开启后用拍摄时间替换拍摄参数
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        // 左侧标题与说明
+        Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = stringResource(R.string.save_location_revoked),
+                text = stringResource(R.string.settings_show_shot_time),
+                fontSize = 16.sp
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.settings_show_shot_time_hint),
                 fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.error
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
+        // 右侧开关
+        Switch(
+            checked = uiState.showShotTime,
+            onCheckedChange = viewModel::onShowShotTimeChanged
+        )
+    }
 
-        Spacer(modifier = Modifier.height(16.dp))
+    Spacer(modifier = Modifier.height(16.dp))
+    HorizontalDivider()  // 水印分区内部细分隔线
+    Spacer(modifier = Modifier.height(16.dp))
 
-        // 操作按钮：选择目录 / 恢复默认
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Button(onClick = onPickDir) {
-                Text(stringResource(R.string.action_pick_dir))
-            }
-            if (treeUri != null) {
-                Spacer(modifier = Modifier.width(12.dp))
-                TextButton(onClick = onReset) {
-                    Text(stringResource(R.string.action_reset_dir))
-                }
-            }
+    // 日期文案开关：开启后用"拍摄时间 − 起始时间"的天数生成文案，并占用参数行
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        // 左侧标题与说明
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.settings_day_count),
+                fontSize = 16.sp
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.settings_day_count_hint),
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
+        // 右侧开关
+        Switch(
+            checked = uiState.dayCountEnabled,
+            onCheckedChange = viewModel::onDayCountEnabledChanged
+        )
+    }
 
-        Spacer(modifier = Modifier.height(20.dp))
+    Spacer(modifier = Modifier.height(12.dp))
 
-        // 行为说明：自定义目录与相册索引的关系
+    // 配置选择：三套日期文案各自独立，点击切换后立即应用到成图
+    Text(
+        text = stringResource(R.string.label_caption_preset),
+        fontSize = 14.sp
+    )
+    Spacer(modifier = Modifier.height(8.dp))
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.horizontalScroll(rememberScrollState())  // 别名较长时可横向滑动
+    ) {
+        repeat(uiState.captionPresets.size) { i ->
+            FilterChip(
+                selected = i == uiState.captionPresetIndex,  // 是否为当前生效配置
+                onClick = { viewModel.onCaptionPresetSelected(i) },  // 切换配置
+                label = {
+                    // 有别名时优先显示别名，未命名时回退为"配置 N"
+                    Text(
+                        uiState.captionPresets[i].name.trim().ifBlank {
+                            stringResource(R.string.caption_preset_name, i + 1)
+                        },
+                        fontSize = 13.sp
+                    )
+                },
+                enabled = uiState.dayCountEnabled,  // 日期文案未启用时不可切换
+                modifier = Modifier.padding(end = 8.dp)
+            )
+        }
+    }
+
+    Spacer(modifier = Modifier.height(4.dp))
+
+    // 配置别名：显示在切换按钮上，便于区分不同用途
+    OutlinedTextField(
+        value = captionPreset.name,
+        onValueChange = viewModel::onCaptionPresetNameChanged,
+        label = { Text(stringResource(R.string.label_caption_preset_name)) },
+        supportingText = { Text(stringResource(R.string.settings_caption_preset_name_hint), fontSize = 12.sp) },
+        singleLine = true,
+        enabled = uiState.dayCountEnabled,  // 未启用日期文案时不可编辑
+        modifier = Modifier.fillMaxWidth()
+    )
+
+    Spacer(modifier = Modifier.height(8.dp))
+
+    // 起始日期：点击打开系统日期选择器
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
         Text(
-            text = stringResource(R.string.save_location_hint),
+            text = stringResource(R.string.label_day_count_start),
+            fontSize = 14.sp,
+            modifier = Modifier.weight(1f)
+        )
+        TextButton(
+            onClick = { showDatePicker = true },
+            enabled = uiState.dayCountEnabled  // 未启用时不可选
+        ) {
+            Text(startDateLabel, fontSize = 15.sp)
+        }
+    }
+
+    // 文案模板输入：{0} 会被替换为天数
+    OutlinedTextField(
+        value = captionPreset.text,
+        onValueChange = viewModel::onDayCountTextChanged,
+        label = { Text(stringResource(R.string.label_day_count_text)) },
+        supportingText = { Text(stringResource(R.string.settings_day_count_text_hint), fontSize = 12.sp) },
+        singleLine = true,
+        enabled = uiState.dayCountEnabled,  // 未启用时不可编辑
+        modifier = Modifier.fillMaxWidth()
+    )
+
+    // 年月日格式开关：开启后 {0} 替换为 X年X个月X天，按需省略高位单位
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        // 左侧标题与说明
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.label_caption_ymd),
+                fontSize = 16.sp
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.settings_caption_ymd_hint),
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        // 右侧开关：仅对当前配置生效
+        Switch(
+            checked = captionPreset.yearMonthDay,
+            onCheckedChange = viewModel::onCaptionYmdChanged,
+            enabled = uiState.dayCountEnabled  // 未启用日期文案时不可切换
+        )
+    }
+
+    // 当前文案实时预览：开关/模板/起始时间变化后可直接确认最终文本
+    if (uiState.dayCountEnabled) {
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = uiState.captionPreview
+                ?.let { stringResource(R.string.label_caption_preview, it) }  // 已有文案时展示结果
+                ?: stringResource(R.string.caption_preview_unavailable),  // 无法生成时说明原因
             fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
+
+    Spacer(modifier = Modifier.height(12.dp))
+
+    // 字体格式：斜体 / 加粗
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text(
+            text = stringResource(R.string.label_caption_style),
+            fontSize = 14.sp,
+            modifier = Modifier.weight(1f)
+        )
+        FilterChip(
+            selected = captionPreset.italic,
+            onClick = { viewModel.onCaptionItalicChanged(!captionPreset.italic) },  // 切换斜体
+            label = { Text(stringResource(R.string.label_italic), fontSize = 13.sp) },
+            enabled = uiState.dayCountEnabled,
+            modifier = Modifier.padding(end = 8.dp)
+        )
+        FilterChip(
+            selected = captionPreset.bold,
+            onClick = { viewModel.onCaptionBoldChanged(!captionPreset.bold) },  // 切换加粗
+            label = { Text(stringResource(R.string.label_bold), fontSize = 13.sp) },
+            enabled = uiState.dayCountEnabled
+        )
+    }
+
+    // 字号：相对风格默认字号的倍数
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text(stringResource(R.string.label_caption_size), fontSize = 14.sp)
+        Spacer(modifier = Modifier.width(8.dp))
+        Slider(
+            value = captionPreset.sizeScale,
+            onValueChange = viewModel::onCaptionSizeChanged,  // 拖动实时更新百分比
+            onValueChangeFinished = viewModel::onCaptionSizeChangeFinished,  // 松手后重新渲染
+            valueRange = 0.5f..1.5f,  // 50% - 150%
+            enabled = uiState.dayCountEnabled,
+            modifier = Modifier.weight(1f)
+        )
+        Text("${(captionPreset.sizeScale * 100).toInt()}%", fontSize = 12.sp)
+    }
+
+    Spacer(modifier = Modifier.height(16.dp))
+    HorizontalDivider()  // 日期文案与统一风格之间的分隔线
+    Spacer(modifier = Modifier.height(16.dp))
+
+    // 统一水印文字风格：开启后各水印行使用相同的字体格式、字间距与透明度
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        // 左侧标题与说明
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = stringResource(R.string.settings_unify_style),
+                fontSize = 16.sp
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.settings_unify_style_hint),
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        // 右侧开关
+        Switch(
+            checked = uiState.unifyStyleEnabled,
+            onCheckedChange = viewModel::onUnifyStyleEnabledChanged
+        )
+    }
+
+    Spacer(modifier = Modifier.height(8.dp))
+
+    // 生效的相框风格：可多选，未勾选的风格保持原有主次排版
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text(
+            text = stringResource(R.string.label_unify_apply),
+            fontSize = 14.sp
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        FrameStyle.entries.forEach { style ->
+            val selected = style in uiState.unifyStyles  // 该风格是否已勾选
+            FilterChip(
+                selected = selected,
+                onClick = { viewModel.onUnifyStyleToggled(style, !selected) },  // 切换该风格
+                label = { Text(style.label, fontSize = 13.sp) },
+                enabled = uiState.unifyStyleEnabled,
+                modifier = Modifier.padding(end = 8.dp)
+            )
+        }
+    }
+
+    // 日期选择弹窗
+    if (showDatePicker) {
+        val pickerState = rememberDatePickerState(
+            initialSelectedDateMillis = captionPreset.start?.times(86_400_000L)  // epochDay 转毫秒，未设置时为空
+        )
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    // 选中的毫秒为 UTC 零点，整除得到 epochDay
+                    pickerState.selectedDateMillis?.let { viewModel.onDayCountStartChanged(it / 86_400_000L) }
+                    showDatePicker = false
+                }) { Text(stringResource(R.string.action_ok)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        ) {
+            DatePicker(state = pickerState)
+        }
+    }
+}
+
+/** 设置页·保存位置分区：自定义目录展示 / 选择 / 恢复默认 */
+@Composable
+private fun SaveLocationSettingsSection(
+    uiState: FrameUiState,
+    viewModel: PhotoFrameViewModel,
+    onPickDir: () -> Unit
+) {
+    Text(
+        text = stringResource(R.string.settings_save_location_title),
+        style = MaterialTheme.typography.titleMedium
+    )
+    Spacer(modifier = Modifier.height(16.dp))
+
+    // 当前保存位置
+    Text(stringResource(R.string.label_save_location), fontSize = 14.sp)
+    Spacer(modifier = Modifier.height(4.dp))
+    Text(
+        text = if (uiState.saveTreeUri == null) stringResource(R.string.save_location_default) else uiState.saveDirLabel,
+        fontSize = 16.sp,
+        style = MaterialTheme.typography.bodyLarge
+    )
+
+    // 授权被系统撤销时提示重新选择
+    if (uiState.saveTreeUri != null && !uiState.saveDirGranted) {
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = stringResource(R.string.save_location_revoked),
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.error
+        )
+    }
+
+    Spacer(modifier = Modifier.height(16.dp))
+
+    // 操作按钮：选择目录 / 恢复默认
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Button(onClick = onPickDir) {
+            Text(stringResource(R.string.action_pick_dir))
+        }
+        if (uiState.saveTreeUri != null) {
+            Spacer(modifier = Modifier.width(12.dp))
+            TextButton(onClick = viewModel::onResetSaveDir) {
+                Text(stringResource(R.string.action_reset_dir))
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(20.dp))
+
+    // 行为说明：自定义目录与相册索引的关系
+    Text(
+        text = stringResource(R.string.save_location_hint),
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 }
 
 @Composable

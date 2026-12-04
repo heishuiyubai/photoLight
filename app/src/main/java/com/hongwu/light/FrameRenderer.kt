@@ -35,9 +35,6 @@ private const val SHADOW_BLUR_RADIUS = 24f
 /** 投影阴影透明度 (0-255) */
 private const val SHADOW_ALPHA = 140
 
-/** 水印文字区域高度比例：占画布高度的 15% */
-private const val WATERMARK_AREA_RATIO = 0.15f
-
 /** 主体图边缘羽化比例：边缘向内淡出的宽度占短边的比例 */
 private const val EDGE_FEATHER_RATIO = 0.07f
 
@@ -330,9 +327,9 @@ fun createGradientFrame(source: Bitmap, watermarkLines: List<String>, bgAlpha: I
     // ---------- 第2层：绘制主体图片 ----------
     // 按 mainScale 缩放，在画布中居中显示，带圆角和柔和投影
     drawMainImage(canvas, rotated, W, H, mainScale)
-//
-//    // ---------- 第3层：绘制水印文字 ----------
-//    // 在底部区域显示 EXIF 拍摄参数
+
+    // ---------- 第3层：绘制水印文字 ----------
+    // 在底部区域显示 EXIF 拍摄参数
     drawWatermarkText(canvas, W, H, watermarkLines, mainScale, caption, unifyWatermark, customTypeface)
 
     // 回收临时旋转图（若不是原图）

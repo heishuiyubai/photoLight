@@ -48,7 +48,6 @@ data class FrameUiState(
     val imageUri: Uri? = null,                // 所选图片的 Uri
     val frameBitmap: Bitmap? = null,          // 合成后的相框预览图
     val styleThumbs: List<StyleThumb> = emptyList(),  // 各风格的小尺寸预览图
-    val watermarkLines: List<String> = emptyList(),  // 当前渲染使用的水印
     val captionPreview: String? = null,       // 当前生效的日期文案文本，用于设置页实时预览
     val customWatermark: String = "",         // 用户输入的水印
     val style: FrameStyle = FrameStyle.GRADIENT,      // 当前相框风格
@@ -629,7 +628,6 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
             it.copy(
                 frameBitmap = composed,  // 新成图
                 renderedScale = state.mainScale,  // 记录本次缩放比例
-                watermarkLines = wmLines,  // 本次使用的水印行
                 captionPreview = caption?.text  // 设置页预览的日期文案
             )
         }

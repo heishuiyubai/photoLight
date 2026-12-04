@@ -1,12 +1,9 @@
-# Add project specific R8 rules here.
-# AGP will combine all keep rule files in src/main/keepRules to pass to R8
+# 项目自定义 R8 保留规则。
+# AGP 会自动把 src/main/keepRules 目录下所有 .keep 文件合并传给 R8。
 #
-# For more details, see
+# 参考文档：
 #   https://d.android.com/r/tools/r8/keep-rules
-
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+#
+# 本项目当前无需额外保留规则：无反射调用、无 WebView JS 接口，
+# Compose 与 androidx 组件所需规则均由各库自带的 consumer rules 提供。
+# 若后续引入按类名反射、JSON 序列化模型等场景，在此按需追加 -keep 规则。
