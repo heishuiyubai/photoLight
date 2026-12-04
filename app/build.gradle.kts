@@ -14,18 +14,19 @@ android {
 
     defaultConfig {
         applicationId = "com.hongwu.light"
-        minSdk = 36
+        minSdk = 29  // 代码用到的最高要求 API 为 ImageDecoder（API 28）与 java.time（API 26），30 过严会挡掉大量存量设备
         targetSdk = 36
         versionCode = 1
-        versionName = "1.7"
+        versionName = "1.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         release {
+            // 开启 R8 代码混淆/剥离与资源压缩（AGP 9.3 新 DSL），显著缩小包体
             optimization {
-                enable = false
+                enable = true
             }
         }
     }
@@ -43,6 +44,7 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.foundation)
     implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.material.icons.core)
     implementation(libs.androidx.compose.ui)
     implementation(libs.androidx.compose.ui.graphics)
     implementation(libs.androidx.compose.ui.tooling.preview)

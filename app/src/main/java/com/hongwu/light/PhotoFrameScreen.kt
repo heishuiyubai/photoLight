@@ -29,6 +29,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
@@ -37,6 +41,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -62,6 +67,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -146,24 +152,39 @@ fun PhotoFrameApp(viewModel: PhotoFrameViewModel = viewModel()) {
                     // 设置页显示返回按钮
                     if (!onFrameScreen) {
                         IconButton(onClick = viewModel::closeSettings) {
-                            Text("←", fontSize = 20.sp, color = MaterialTheme.colorScheme.primary)
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.action_back_desc)
+                            )
                         }
                     }
                 },
                 actions = {
                     if (onFrameScreen && uiState.originalBitmap != null && !uiState.isLoading) {
-                        // 旋转按钮：点击后顺时针旋转 90°
+                        // 旋转按钮：点击后顺时针旋转 90°（icons-core 无此图标，用官方 baseline 矢量资源）
                         IconButton(onClick = viewModel::rotate) {
-                            Text("⟳", fontSize = 20.sp, color = MaterialTheme.colorScheme.primary)
+                            Icon(
+                                painter = painterResource(R.drawable.ic_rotate_90_cw),
+                                contentDescription = stringResource(R.string.action_rotate_desc),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
                         }
                         IconButton(onClick = launchPicker) {
-                            Text("+", fontSize = 24.sp, color = MaterialTheme.colorScheme.primary)
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = stringResource(R.string.action_add_photo_desc),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
                         }
                     }
                     // 设置入口：仅在相框页显示
                     if (onFrameScreen) {
                         IconButton(onClick = viewModel::openSettings) {
-                            Text("⚙", fontSize = 20.sp, color = MaterialTheme.colorScheme.primary)
+                            Icon(
+                                imageVector = Icons.Filled.Settings,
+                                contentDescription = stringResource(R.string.action_settings_desc),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
                         }
                     }
                 }

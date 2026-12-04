@@ -10,6 +10,11 @@
     <string name="frame_generating">相框生成中…</string>
     <string name="load_failed">图片加载失败，请重试</string>
     <string name="frame_preview_desc">相框预览</string>
+    <!-- 工具栏图标无障碍描述 -->
+    <string name="action_back_desc">返回</string>
+    <string name="action_rotate_desc">顺时针旋转 90 度</string>
+    <string name="action_add_photo_desc">更换照片</string>
+    <string name="action_settings_desc">设置</string>
     <!-- 空状态页 -->
     <string name="empty_state_title">选择一张照片\n添加专业相框</string>
     <string name="select_image">选择图片</string>

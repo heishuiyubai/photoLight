@@ -2,6 +2,7 @@ package com.hongwu.light
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import java.text.SimpleDateFormat
 import java.time.LocalDate
@@ -44,7 +45,7 @@ fun readExifInfo(context: Context, uri: Uri): ShotInfo {
             )
         } ?: ShotInfo()
     } catch (e: Exception) {
-        e.printStackTrace()
+        Log.w("ExifReader", "读取 EXIF 失败，按无信息处理", e)
         ShotInfo()
     }
 }

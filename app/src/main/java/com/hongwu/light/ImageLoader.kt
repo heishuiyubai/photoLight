@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.max
@@ -70,7 +71,7 @@ private fun decodeWithBitmapFactory(context: Context, uri: Uri, targetSize: Int,
         BitmapFactory.decodeStream(it, null, decodeOpts)
     }
 } catch (e: Exception) {
-    e.printStackTrace()
+    Log.w("ImageLoader", "BitmapFactory 兜底解码失败", e)
     null
 }
 

@@ -58,7 +58,7 @@ data class FrameUiState(
     val saveDirGranted: Boolean = true,       // 自定义目录的持久化授权是否仍有效
     val showShotTime: Boolean = false,        // 是否在拍摄参数位置展示拍摄时间
     val dayCountEnabled: Boolean = false,     // 是否启用日期文案（如"小朋友出生88天"）
-    val captionPresets: List<CaptionPreset> = List(WatermarkPrefs.CAPTION_PRESET_COUNT) { CaptionPreset() },  // 三套可切换的日期文案配置
+    val captionPresets: List<CaptionPreset> = List(AppPrefs.CAPTION_PRESET_COUNT) { CaptionPreset() },  // 三套可切换的日期文案配置
     val captionPresetIndex: Int = 0,          // 当前选中并生效的日期文案配置序号
     val unifyStyleEnabled: Boolean = false,   // 是否统一各水印行的字体格式、字间距与透明度
     val unifyStyles: Set<FrameStyle> = FrameStyle.entries.toSet(),  // 统一风格生效的相框风格
@@ -105,43 +105,43 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         restoreJob = viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
             // 保存位置
-            val treeUri = SaveLocationPrefs.loadTreeUri(app)
+            val treeUri = AppPrefs.loadTreeUri(app)
             // 水印与日期文案设置
-            val showShotTime = WatermarkPrefs.loadShowShotTime(app)
-            val dayCountEnabled = WatermarkPrefs.loadDayCountEnabled(app)
-            val presets = List(WatermarkPrefs.CAPTION_PRESET_COUNT) { i ->
+            val showShotTime = AppPrefs.loadShowShotTime(app)
+            val dayCountEnabled = AppPrefs.loadDayCountEnabled(app)
+            val presets = List(AppPrefs.CAPTION_PRESET_COUNT) { i ->
                 CaptionPreset(
-                    start = WatermarkPrefs.loadDayCountStart(app, i),
-                    text = WatermarkPrefs.loadDayCountText(app, i),
-                    italic = WatermarkPrefs.loadCaptionItalic(app, i),
-                    bold = WatermarkPrefs.loadCaptionBold(app, i),
-                    sizeScale = WatermarkPrefs.loadCaptionSize(app, i),
-                    yearMonthDay = WatermarkPrefs.loadCaptionYmd(app, i),
-                    name = WatermarkPrefs.loadCaptionName(app, i)
+                    start = AppPrefs.loadDayCountStart(app, i),
+                    text = AppPrefs.loadDayCountText(app, i),
+                    italic = AppPrefs.loadCaptionItalic(app, i),
+                    bold = AppPrefs.loadCaptionBold(app, i),
+                    sizeScale = AppPrefs.loadCaptionSize(app, i),
+                    yearMonthDay = AppPrefs.loadCaptionYmd(app, i),
+                    name = AppPrefs.loadCaptionName(app, i)
                 )
             }
-            val activePreset = WatermarkPrefs.loadDayCountActive(app)
-            val unifyEnabled = WatermarkPrefs.loadUnifyEnabled(app)
-            val unifyStyles = WatermarkPrefs.loadUnifyStyles(app)
+            val activePreset = AppPrefs.loadDayCountActive(app)
+            val unifyEnabled = AppPrefs.loadUnifyEnabled(app)
+            val unifyStyles = AppPrefs.loadUnifyStyles(app)
                 .mapNotNull { name -> FrameStyle.entries.firstOrNull { it.name == name } }
                 .toSet()
-            val fullResExport = WatermarkPrefs.loadExportFullRes(app)
+            val fullResExport = AppPrefs.loadExportFullRes(app)
             // 自定义字体（大字体文件解析可达上百毫秒）
-            val fontPath = WatermarkPrefs.loadFontPath(app)
+            val fontPath = AppPrefs.loadFontPath(app)
             val typeface = FontManager.loadTypeface(fontPath)
             // 记录存在但加载失败时视为失效，清除偏好避免重复尝试
             if (fontPath != null && typeface == null) {
-                WatermarkPrefs.saveFontPath(app, null)
-                WatermarkPrefs.saveFontName(app, null)
+                AppPrefs.saveFontPath(app, null)
+                AppPrefs.saveFontName(app, null)
             }
-            val fontName = if (typeface != null) WatermarkPrefs.loadFontName(app) else null
+            val fontName = if (typeface != null) AppPrefs.loadFontName(app) else null
             // 一次性写回全部恢复的状态
             customTypeface = typeface
             _uiState.update {
                 it.copy(
                     saveTreeUri = treeUri,  // 自定义目录
                     saveDirLabel = treeUri?.let { u -> describeTreeUri(app, u) } ?: "",  // 可读路径
-                    saveDirGranted = treeUri?.let { u -> SaveLocationPrefs.hasPermission(app, u) } ?: true,  // 授权状态
+                    saveDirGranted = treeUri?.let { u -> AppPrefs.hasPermission(app, u) } ?: true,  // 授权状态
                     showShotTime = showShotTime,
                     dayCountEnabled = dayCountEnabled,
                     captionPresets = presets,
@@ -166,12 +166,12 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     private fun refreshSaveLocation() {
         viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
-            val uri = SaveLocationPrefs.loadTreeUri(app)
+            val uri = AppPrefs.loadTreeUri(app)
             _uiState.update {
                 it.copy(
                     saveTreeUri = uri,
                     saveDirLabel = uri?.let { u -> describeTreeUri(app, u) } ?: "",
-                    saveDirGranted = uri?.let { u -> SaveLocationPrefs.hasPermission(app, u) } ?: true
+                    saveDirGranted = uri?.let { u -> AppPrefs.hasPermission(app, u) } ?: true
                 )
             }
         }
@@ -185,13 +185,13 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 用户选定自定义保存目录：申请持久化授权并写入偏好 */
     fun onSaveDirPicked(uri: Uri) {
         val app = getApplication<Application>()
-        SaveLocationPrefs.takePermission(app, uri)  // 申请重启后仍可写的持久化授权
-        SaveLocationPrefs.saveTreeUri(app, uri)  // 保存目录设置
+        AppPrefs.takePermission(app, uri)  // 申请重启后仍可写的持久化授权
+        AppPrefs.saveTreeUri(app, uri)  // 保存目录设置
         _uiState.update {
             it.copy(
                 saveTreeUri = uri,  // 新目录
                 saveDirLabel = describeTreeUri(app, uri),  // 可读路径
-                saveDirGranted = SaveLocationPrefs.hasPermission(app, uri)  // 授权结果
+                saveDirGranted = AppPrefs.hasPermission(app, uri)  // 授权结果
             )
         }
     }
@@ -199,8 +199,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 清除自定义目录设置，恢复为保存到系统相册 */
     fun onResetSaveDir() {
         val app = getApplication<Application>()
-        _uiState.value.saveTreeUri?.let { SaveLocationPrefs.releasePermission(app, it) }  // 释放持久化授权
-        SaveLocationPrefs.saveTreeUri(app, null)  // 清空偏好
+        _uiState.value.saveTreeUri?.let { AppPrefs.releasePermission(app, it) }  // 释放持久化授权
+        AppPrefs.saveTreeUri(app, null)  // 清空偏好
         _uiState.update { it.copy(saveTreeUri = null, saveDirLabel = "", saveDirGranted = true) }
     }
 
@@ -310,14 +310,14 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 切换"原图分辨率导出"：开启后保存时对原图全分辨率重新合成，画质不再受预览 2048 上限限制 */
     fun onExportFullResChanged(enabled: Boolean) {
         if (_uiState.value.exportFullRes == enabled) return  // 状态未变化不处理
-        WatermarkPrefs.saveExportFullRes(getApplication(), enabled)  // 持久化开关
+        AppPrefs.saveExportFullRes(getApplication(), enabled)  // 持久化开关
         _uiState.update { it.copy(exportFullRes = enabled) }  // 更新状态（不影响预览，无需重渲染）
     }
 
     /** 切换"展示拍摄时间"：开启后用拍摄时间替换快门、光圈等参数，需重新合成水印 */
     fun onShowShotTimeChanged(enabled: Boolean) {
         if (_uiState.value.showShotTime == enabled) return  // 状态未变化不处理
-        WatermarkPrefs.saveShowShotTime(getApplication(), enabled)  // 持久化开关
+        AppPrefs.saveShowShotTime(getApplication(), enabled)  // 持久化开关
         _uiState.update { it.copy(showShotTime = enabled) }  // 更新状态
         reRenderFrame()  // 水印内容变化，重新渲染
     }
@@ -325,7 +325,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 切换"日期文案"：开启后用起始日期与拍摄时间的天数差替换参数行 */
     fun onDayCountEnabledChanged(enabled: Boolean) {
         if (_uiState.value.dayCountEnabled == enabled) return  // 状态未变化不处理
-        WatermarkPrefs.saveDayCountEnabled(getApplication(), enabled)  // 持久化开关
+        AppPrefs.saveDayCountEnabled(getApplication(), enabled)  // 持久化开关
         _uiState.update { it.copy(dayCountEnabled = enabled) }  // 更新状态
         reRenderFrame()  // 水印内容变化，重新渲染
     }
@@ -333,7 +333,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 选择日期文案配置：切换后立即用该配置的文案重新渲染 */
     fun onCaptionPresetSelected(index: Int) {
         if (_uiState.value.captionPresetIndex == index) return  // 重复选择当前配置不处理
-        WatermarkPrefs.saveDayCountActive(getApplication(), index)  // 持久化选中项
+        AppPrefs.saveDayCountActive(getApplication(), index)  // 持久化选中项
         _uiState.update { it.copy(captionPresetIndex = index) }  // 更新选中配置
         reRenderFrame()  // 配置变化，重新渲染
     }
@@ -342,7 +342,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     fun onDayCountStartChanged(epochDay: Long) {
         val index = _uiState.value.captionPresetIndex  // 当前选中的配置序号
         if (_uiState.value.captionPresets[index].start == epochDay) return  // 日期未变化不处理
-        WatermarkPrefs.saveDayCountStart(getApplication(), index, epochDay)  // 持久化到当前配置
+        AppPrefs.saveDayCountStart(getApplication(), index, epochDay)  // 持久化到当前配置
         updateActivePreset { it.copy(start = epochDay) }  // 更新界面状态
         reRenderFrame()  // 天数变化，重新渲染
     }
@@ -350,7 +350,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 当前配置的文案模板输入：立即持久化，停止输入 500ms 后再重新渲染 */
     fun onDayCountTextChanged(text: String) {
         val index = _uiState.value.captionPresetIndex  // 当前选中的配置序号
-        WatermarkPrefs.saveDayCountText(getApplication(), index, text)  // 模板持久化到当前配置
+        AppPrefs.saveDayCountText(getApplication(), index, text)  // 模板持久化到当前配置
         updateActivePreset { it.copy(text = text) }  // 更新界面状态
         inputDebounceJob?.cancel()  // 取消上一次防抖任务
         inputDebounceJob = viewModelScope.launch {
@@ -363,7 +363,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     fun onCaptionItalicChanged(italic: Boolean) {
         val index = _uiState.value.captionPresetIndex  // 当前选中的配置序号
         if (_uiState.value.captionPresets[index].italic == italic) return  // 状态未变化不处理
-        WatermarkPrefs.saveCaptionItalic(getApplication(), index, italic)  // 持久化到当前配置
+        AppPrefs.saveCaptionItalic(getApplication(), index, italic)  // 持久化到当前配置
         updateActivePreset { it.copy(italic = italic) }  // 更新界面状态
         reRenderFrame()  // 字体格式变化，重新渲染
     }
@@ -372,7 +372,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     fun onCaptionBoldChanged(bold: Boolean) {
         val index = _uiState.value.captionPresetIndex  // 当前选中的配置序号
         if (_uiState.value.captionPresets[index].bold == bold) return  // 状态未变化不处理
-        WatermarkPrefs.saveCaptionBold(getApplication(), index, bold)  // 持久化到当前配置
+        AppPrefs.saveCaptionBold(getApplication(), index, bold)  // 持久化到当前配置
         updateActivePreset { it.copy(bold = bold) }  // 更新界面状态
         reRenderFrame()  // 字体格式变化，重新渲染
     }
@@ -386,7 +386,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     fun onCaptionSizeChangeFinished() {
         val index = _uiState.value.captionPresetIndex  // 当前选中的配置序号
         val scale = _uiState.value.captionPresets[index].sizeScale  // 当前配置的字号倍数
-        WatermarkPrefs.saveCaptionSize(getApplication(), index, scale)  // 持久化倍数
+        AppPrefs.saveCaptionSize(getApplication(), index, scale)  // 持久化倍数
         reRenderFrame()  // 字号变化，重新渲染
     }
 
@@ -394,7 +394,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     fun onCaptionYmdChanged(enabled: Boolean) {
         val index = _uiState.value.captionPresetIndex  // 当前选中的配置序号
         if (_uiState.value.captionPresets[index].yearMonthDay == enabled) return  // 状态未变化不处理
-        WatermarkPrefs.saveCaptionYmd(getApplication(), index, enabled)  // 持久化到当前配置
+        AppPrefs.saveCaptionYmd(getApplication(), index, enabled)  // 持久化到当前配置
         updateActivePreset { it.copy(yearMonthDay = enabled) }  // 更新界面状态
         reRenderFrame()  // 文案内容变化，重新渲染
     }
@@ -403,7 +403,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     fun onCaptionPresetNameChanged(name: String) {
         val index = _uiState.value.captionPresetIndex  // 当前选中的配置序号
         if (_uiState.value.captionPresets[index].name == name) return  // 名称未变化不处理
-        WatermarkPrefs.saveCaptionName(getApplication(), index, name)  // 持久化到当前配置
+        AppPrefs.saveCaptionName(getApplication(), index, name)  // 持久化到当前配置
         updateActivePreset { it.copy(name = name) }  // 更新界面状态
     }
 
@@ -420,7 +420,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 切换"统一水印文字风格"：开启后各水印行使用相同字体格式、字间距与透明度 */
     fun onUnifyStyleEnabledChanged(enabled: Boolean) {
         if (_uiState.value.unifyStyleEnabled == enabled) return  // 状态未变化不处理
-        WatermarkPrefs.saveUnifyEnabled(getApplication(), enabled)  // 持久化开关
+        AppPrefs.saveUnifyEnabled(getApplication(), enabled)  // 持久化开关
         _uiState.update { it.copy(unifyStyleEnabled = enabled) }  // 更新状态
         reRenderFrame()  // 水印风格变化，重新渲染
     }
@@ -430,7 +430,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         val current = _uiState.value.unifyStyles  // 当前生效风格集合
         val next = if (selected) current + style else current - style  // 勾选为加入，取消为移除
         if (next == current) return  // 集合未变化不处理
-        WatermarkPrefs.saveUnifyStyles(getApplication(), next.map { it.name }.toSet())  // 持久化名称集合
+        AppPrefs.saveUnifyStyles(getApplication(), next.map { it.name }.toSet())  // 持久化名称集合
         _uiState.update { it.copy(unifyStyles = next) }  // 更新状态
         reRenderFrame()  // 当前风格的统一状态可能变化，重新渲染
     }
@@ -465,8 +465,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                 return@launch
             }
             // 持久化字体路径与展示名称
-            WatermarkPrefs.saveFontPath(app, imported.path)
-            WatermarkPrefs.saveFontName(app, imported.displayName)
+            AppPrefs.saveFontPath(app, imported.path)
+            AppPrefs.saveFontName(app, imported.displayName)
             // 更新内存中的字体与界面状态
             customTypeface = typeface
             _uiState.update {
@@ -481,8 +481,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         val app = getApplication<Application>()
         val path = _uiState.value.customFontPath  // 当前字体文件路径
         customTypeface = null  // 内存中立即回退系统字体
-        WatermarkPrefs.saveFontPath(app, null)  // 清除路径记录
-        WatermarkPrefs.saveFontName(app, null)  // 清除名称记录
+        AppPrefs.saveFontPath(app, null)  // 清除路径记录
+        AppPrefs.saveFontName(app, null)  // 清除名称记录
         _uiState.update { it.copy(customFontPath = null, customFontName = null) }  // 更新界面状态
         // 删除磁盘上的字体文件，避免占用空间
         viewModelScope.launch(Dispatchers.IO) { FontManager.deleteFont(path) }
