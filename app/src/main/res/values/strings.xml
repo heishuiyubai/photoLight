@@ -3,6 +3,9 @@
     <!-- 顶部标题 -->
     <string name="title_preview">相框预览</string>
     <string name="title_home">图片相框</string>
+    <!-- 系统"打开方式/分享"面板中显示的本应用条目名 -->
+    <string name="open_with_frame">用相框打开</string>
+    <string name="share_to_frame">分享到相框</string>
     <!-- 操作与提示 -->
     <string name="action_save">保存</string>
     <string name="save_success">已保存到相册（%1$s）</string>

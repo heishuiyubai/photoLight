@@ -206,6 +206,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 选中图片后：加载图片、读取 EXIF、合成相框 */
     fun onImagePicked(uri: Uri) {
         val app = getApplication<Application>()
+        // 同一张图片已在画布上时跳过：外部"打开方式"重复投递、旋转重建都会再给一次 uri
+        if (_uiState.value.imageUri == uri && _uiState.value.originalBitmap?.isRecycled == false) return
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
 

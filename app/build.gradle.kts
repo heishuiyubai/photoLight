@@ -17,7 +17,7 @@ android {
         minSdk = 29  // 代码用到的最高要求 API 为 ImageDecoder（API 28）与 java.time（API 26），30 过严会挡掉大量存量设备
         targetSdk = 36
         versionCode = 1
-        versionName = "1.8"
+        versionName = "1.9"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -78,9 +78,14 @@ import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PhotoFrameApp(viewModel: PhotoFrameViewModel = viewModel()) {
+fun PhotoFrameApp(incomingUri: Uri? = null, viewModel: PhotoFrameViewModel = viewModel()) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
+
+    // 外部"打开方式/分享"带图进来时，直接走与应用内选图完全相同的流程
+    LaunchedEffect(incomingUri) {
+        incomingUri?.let(viewModel::onImagePicked)
+    }
 
     // 平滑缩放动画：拖动过程中实时响应，松手后再渲染实际 Bitmap
     val animatedScale by animateFloatAsState(
