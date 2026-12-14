@@ -8,13 +8,17 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -44,6 +48,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -62,9 +67,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -75,6 +86,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
+import kotlin.math.hypot
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -134,10 +146,33 @@ fun PhotoFrameApp(incomingUri: Uri? = null, viewModel: PhotoFrameViewModel = vie
         uri?.let { viewModel.onFontPicked(it) }  // 选定字体后复制并启用
     }
 
-    // 设置页拦截系统返回键，返回相框页而不是直接退出应用
-    BackHandler(enabled = uiState.screen == AppScreen.SETTINGS, onBack = viewModel::closeSettings)
+    // 拼图多选图片选择器：一次最多选 COLLAGE_MAX_PHOTOS 张
+    val collagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(COLLAGE_MAX_PHOTOS)
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) viewModel.onCollageImagesPicked(uris)  // 按空槽位顺序填入
+    }
 
+    // 启动系统相册多选
+    val launchCollagePicker = {
+        collagePickerLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+        )
+    }
+
+    // 单张替换选择器：只给当前选中的槽位换图
+    val replacePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        uri?.let(viewModel::replaceCollagePhoto)
+    }
+
+    // 设置页与拼图页都拦截返回键，返回相框页而不是直接退出应用
     val onFrameScreen = uiState.screen == AppScreen.FRAME  // 当前是否相框页
+    val onCollageScreen = uiState.screen == AppScreen.COLLAGE  // 当前是否拼图页
+    BackHandler(enabled = !onFrameScreen, onBack = {
+        if (onCollageScreen) viewModel.closeCollage() else viewModel.closeSettings()
+    })
 
     Scaffold(
         topBar = {
@@ -146,6 +181,7 @@ fun PhotoFrameApp(incomingUri: Uri? = null, viewModel: PhotoFrameViewModel = vie
                     Text(
                         stringResource(
                             when {
+                                onCollageScreen -> R.string.title_collage  // 拼图页标题
                                 !onFrameScreen -> R.string.title_settings  // 设置页标题
                                 uiState.originalBitmap != null -> R.string.title_preview
                                 else -> R.string.title_home
@@ -154,9 +190,11 @@ fun PhotoFrameApp(incomingUri: Uri? = null, viewModel: PhotoFrameViewModel = vie
                     )
                 },
                 navigationIcon = {
-                    // 设置页显示返回按钮
+                    // 设置页与拼图页显示返回按钮
                     if (!onFrameScreen) {
-                        IconButton(onClick = viewModel::closeSettings) {
+                        IconButton(onClick = {
+                            if (onCollageScreen) viewModel.closeCollage() else viewModel.closeSettings()
+                        }) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                                 contentDescription = stringResource(R.string.action_back_desc)
@@ -182,6 +220,22 @@ fun PhotoFrameApp(incomingUri: Uri? = null, viewModel: PhotoFrameViewModel = vie
                             )
                         }
                     }
+                    // 拼图页的加图入口
+                    if (onCollageScreen && !uiState.isLoading) {
+                        IconButton(onClick = launchCollagePicker) {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = stringResource(R.string.collage_add_photos),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    // 拼图入口：已有单图时也能直接开始拼图
+                    if (onFrameScreen && uiState.originalBitmap != null) {
+                        TextButton(onClick = viewModel::openCollage) {
+                            Text(stringResource(R.string.action_collage), fontSize = 14.sp)
+                        }
+                    }
                     // 设置入口：仅在相框页显示
                     if (onFrameScreen) {
                         IconButton(onClick = viewModel::openSettings) {
@@ -196,8 +250,12 @@ fun PhotoFrameApp(incomingUri: Uri? = null, viewModel: PhotoFrameViewModel = vie
             )
         },
         floatingActionButton = {
-            // 保存按钮只在相框页出现
-            if (onFrameScreen && uiState.originalBitmap != null && !uiState.isLoading) {
+            // 保存按钮：拼图页保存拼图，相框页保存单图相框
+            if (onCollageScreen && uiState.collagePhotos.isNotEmpty() && !uiState.isLoading) {
+                FloatingActionButton(onClick = viewModel::saveCollage) {
+                    Text(stringResource(R.string.action_save), fontSize = 14.sp, color = Color.White)
+                }
+            } else if (onFrameScreen && uiState.originalBitmap != null && !uiState.isLoading) {
                 FloatingActionButton(onClick = viewModel::save) {
                     Text(stringResource(R.string.action_save), fontSize = 14.sp, color = Color.White)
                 }
@@ -230,8 +288,321 @@ fun PhotoFrameApp(incomingUri: Uri? = null, viewModel: PhotoFrameViewModel = vie
                     uiState = uiState,
                     animatedScale = animatedScale,
                     launchPicker = launchPicker,
+                    openCollage = viewModel::openCollage,
                     viewModel = viewModel,
                     modifier = Modifier.fillMaxSize()
+                )
+                AppScreen.COLLAGE -> CollageContent(
+                    uiState = uiState,
+                    viewModel = viewModel,
+                    onAddPhotos = launchCollagePicker,
+                    onReplacePhoto = { replacePickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    ) },  // 给选中槽位换一张
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
+}
+
+/** 槽位显示名随版式变化：三格叫主图/辅图，四宫格按方位称呼 */
+private fun collageSlotLabelRes(layout: CollageLayout, slot: Int): Int = when (layout) {
+    CollageLayout.THREE -> when (slot) {
+        0 -> R.string.collage_slot_main
+        1 -> R.string.collage_slot_aux1
+        else -> R.string.collage_slot_aux2
+    }
+    CollageLayout.GRID -> when (slot) {
+        0 -> R.string.collage_slot_tl
+        1 -> R.string.collage_slot_tr
+        2 -> R.string.collage_slot_bl
+        else -> R.string.collage_slot_br
+    }
+}
+
+/**
+ * 拼图页内容：固定格子画布（1 主 2 辅 或 四宫格）+ 槽位切换 + 版式、画幅、底板与图片操作
+ * 格子位置只由 collageSlotRect 决定：照片、选中框、命中检测共用同一个矩形，所以不会错位
+ */
+@Composable
+private fun CollageContent(
+    uiState: FrameUiState,
+    viewModel: PhotoFrameViewModel,
+    onAddPhotos: () -> Unit,
+    onReplacePhoto: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val photos = uiState.collagePhotos  // 各槽位与位图
+    val layout = uiState.collageLayout  // 当前版式（三格 / 四宫格）
+    val ratio = uiState.collageRatio    // 当前画幅比例
+    val filled = photos.map { it.slot } // 已放入图片的槽位
+    val selectedSlot = uiState.collageSelectedSlot?.takeIf { it in filled }  // 选中槽位（失效当未选中）
+    val selectionColor = MaterialTheme.colorScheme.primary.toArgb()  // 选中框颜色
+    // 水印快照在组合期取：风格、自定义水印、天数文案、拍摄时间、统一风格、字体任何一项变化都会重算并触发重绘
+    val wm = viewModel.collageWatermark()
+
+    Column(modifier = modifier) {  // 画布完整可见，控件单独滚动，避免画布被顶出屏幕
+        if (uiState.isLoading) {
+            // 解码期间给出提示（不影响继续调整已有槽位）
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp)
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(stringResource(R.string.collage_importing), fontSize = 13.sp)
+            }
+        }
+
+        // 版式选择：放在空态与编辑区之外，一张图都没有时也能先挑四宫格
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+        ) {
+            Text(stringResource(R.string.label_collage_layout), fontSize = 14.sp)
+            Spacer(modifier = Modifier.width(8.dp))
+            CollageLayout.entries.forEach { item ->
+                FilterChip(
+                    selected = item == layout,
+                    onClick = { viewModel.onCollageLayoutChanged(item) },
+                    label = { Text(item.label, fontSize = 13.sp) },
+                    modifier = Modifier.padding(end = 6.dp)
+                )
+            }
+        }
+
+        if (photos.isEmpty()) {
+            // 空态：引导先选图
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text(
+                    text = stringResource(if (layout == CollageLayout.GRID) R.string.collage_empty_hint_grid else R.string.collage_empty_hint),
+                    textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+                Button(onClick = onAddPhotos, shape = RoundedCornerShape(50)) {
+                    Text(stringResource(R.string.collage_add_photos), fontSize = 16.sp)
+                }
+            }
+        } else {
+            // 编辑画布：在剩余可视区内等比适配，保证整张拼图（含底部水印带）完整可见
+            BoxWithConstraints(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                val ratioF = ratio.wRatio / ratio.hRatio           // 画幅宽高比
+                val canvasW = minOf(maxWidth, maxHeight * ratioF)   // 先受高度限制，再受宽度限制
+                Box(
+                    modifier = Modifier
+                        .size(canvasW, canvasW / ratioF)
+                        // 预览区不用圆角裁切：导出图是直角，裁角会让预览与保存结果不一致
+                        .clip(RectangleShape)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RectangleShape)
+                        .pointerInput(filled, layout, wm.band) {
+                            // 一段式手势：按下即选中命中的格子，双指捏合缩放该格画面，拖动平移裁切窗口
+                            // 格子位置固定不动，手势只改裁切窗口，所以不存在"框与照片错位"这类问题
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)   // 首个按下点
+                                val viewW = size.width.toFloat()                      // 画布像素宽（与绘制同源）
+                                val viewH = size.height.toFloat()                     // 画布像素高
+                                val slot = hitTestCollage(down.position.x, down.position.y, viewW, viewH, filled, layout, wm.band)  // 按在哪一格
+                                viewModel.onCollageSlotTapped(slot)                   // 按下即选中，点在留白则取消选中
+                                var prevDist = 0f                                     // 上一帧双指间距，0 表示还没基准
+                                var prevCentroid = down.position                      // 上一帧触点中心
+                                var prevCount = 1                                     // 上一帧触点个数
+                                while (true) {
+                                    val event = awaitPointerEvent()                   // 等待下一个指针事件
+                                    val active = event.changes.filter { it.pressed }   // 仍按着的触点
+                                    if (active.isEmpty()) break                        // 全部抬起即手势结束
+                                    val centroid = Offset(                            // 当前触点中心
+                                        active.sumOf { it.position.x.toDouble() }.toFloat() / active.size,
+                                        active.sumOf { it.position.y.toDouble() }.toFloat() / active.size
+                                    )
+                                    val countChanged = active.size != prevCount        // 起指落指的那一帧基准要重建
+                                    if (active.size >= 2) {                            // 双指才产生缩放
+                                        val dist = hypot(     // 两指间距
+                                            (active[0].position.x - active[1].position.x).toDouble(),
+                                            (active[0].position.y - active[1].position.y).toDouble()
+                                        ).toFloat()
+                                        if (!countChanged && dist > 0f && prevDist > 0f) {
+                                            slot?.let { viewModel.zoomCollage(it, dist / prevDist) }  // 相对上一帧的倍数
+                                        }
+                                        prevDist = dist                                // 记下间距作为下一帧基准
+                                    } else {
+                                        prevDist = 0f                                  // 回到单指时清掉缩放基准
+                                    }
+                                    val delta = centroid - prevCentroid                // 触点中心位移即平移量
+                                    if (!countChanged && delta != Offset.Zero) {       // 换指帧不产生位移
+                                        slot?.let { viewModel.panCollage(it, delta.x / viewW, delta.y / viewH, wm.band) }
+                                    }
+                                    prevCentroid = centroid                            // 更新平移基准
+                                    prevCount = active.size                            // 更新触点个数基准
+                                    active.forEach { it.consume() }                    // 消费事件，避免与外层滚动抢手势
+                                }
+                            }
+                        }
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawIntoCanvas { composeCanvas ->
+                            // 照片矩形、选中框、命中区都在 drawCollage 里由同一份 W/H 推出，必然重合
+                            drawCollage(
+                                composeCanvas.nativeCanvas,
+                                size.width.toInt(), size.height.toInt(),
+                                photos, layout, uiState.collagePlate,
+                                selectedSlot, selectionColor,
+                                wm
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 控件区：画幅、底板、槽位与图片操作，空间不够时单独滚动
+            // 底部留出保存按钮的高度（56 + 两侧 16 边距），否则最右侧的删除按钮会被它压住
+            Column(modifier = Modifier.padding(bottom = 88.dp).verticalScroll(rememberScrollState())) {
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                // 画幅比例选择
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp)
+                ) {
+                    Text(stringResource(R.string.label_collage_ratio), fontSize = 14.sp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    CollageRatio.entries.forEach { item ->
+                        FilterChip(
+                            selected = item == ratio,
+                            onClick = { viewModel.onCollageRatioChanged(item) },
+                            label = { Text(item.label, fontSize = 13.sp) },
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                // 底板颜色选择（同时切换水印墨色）
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp)
+                ) {
+                    Text(stringResource(R.string.label_collage_plate), fontSize = 14.sp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    CollagePlate.entries.forEach { item ->
+                        FilterChip(
+                            selected = item == uiState.collagePlate,
+                            onClick = { viewModel.onCollagePlateChanged(item) },
+                            label = { Text(item.label, fontSize = 13.sp) },
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                // 自定义水印输入：与相框页共用同一条设置，留空则按主图 EXIF 生成水印行
+                OutlinedTextField(
+                    value = uiState.customWatermark,
+                    onValueChange = viewModel::onWatermarkChanged,
+                    label = { Text(stringResource(R.string.watermark_input_label)) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                )
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                // 槽位切换：点画面也能选中，这一行是给点不准时的备用入口
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp)
+                ) {
+                    Text(stringResource(R.string.label_collage_slot), fontSize = 14.sp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    (0 until layout.slotCount).forEach { slot ->
+                        FilterChip(
+                            selected = slot == selectedSlot,
+                            onClick = { viewModel.onCollageSlotTapped(slot) },
+                            enabled = slot in filled,  // 空格子不可选
+                            label = {
+                                Text(
+                                    text = stringResource(collageSlotLabelRes(layout, slot)),
+                                    fontSize = 13.sp
+                                )
+                            },
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                // 图片操作：未选中格子时只有"添加图片"可用
+                Row(
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp)
+                ) {
+                    TextButton(onClick = onAddPhotos, enabled = filled.size < layout.slotCount) {
+                        Text(stringResource(R.string.collage_add_photos), fontSize = 14.sp)
+                    }
+                    TextButton(onClick = onReplacePhoto, enabled = selectedSlot != null) {
+                        Text(stringResource(R.string.collage_replace), fontSize = 14.sp)
+                    }
+                    TextButton(
+                        onClick = { selectedSlot?.let(viewModel::onCollageSwapWithMain) },
+                        enabled = selectedSlot != null && selectedSlot != 0  // 首格自己不用设为首格
+                    ) {
+                        // 按钮文案跟着版式走：三格叫"设为主图"，四宫格叫"设为左上"
+                        Text(
+                            text = stringResource(R.string.collage_make_slot, stringResource(collageSlotLabelRes(layout, 0))),
+                            fontSize = 14.sp
+                        )
+                    }
+                    TextButton(
+                        onClick = { selectedSlot?.let(viewModel::resetCollageCrop) },
+                        enabled = selectedSlot != null
+                    ) {
+                        Text(stringResource(R.string.collage_reset_crop), fontSize = 14.sp)
+                    }
+                    TextButton(
+                        onClick = { selectedSlot?.let(viewModel::onCollagePhotoRemoved) },
+                        enabled = selectedSlot != null
+                    ) {
+                        Text(stringResource(R.string.action_collage_remove), fontSize = 14.sp)
+                    }
+                }
+
+                Text(
+                    text = stringResource(R.string.collage_hint),
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 16.dp)
                 )
             }
         }
@@ -244,6 +615,7 @@ private fun FrameContent(
     uiState: FrameUiState,
     animatedScale: Float,
     launchPicker: () -> Unit,
+    openCollage: () -> Unit,
     viewModel: PhotoFrameViewModel,
     modifier: Modifier = Modifier
 ) {
@@ -287,7 +659,7 @@ private fun FrameContent(
                     )
                 }
                 // 状态 3: 未选择图片，显示空状态页
-                else -> EmptyState(onSelectClick = launchPicker)
+                else -> EmptyState(onSelectClick = launchPicker, onCollageClick = openCollage)
             }
         }
 
@@ -892,7 +1264,7 @@ private fun SaveLocationSettingsSection(
 }
 
 @Composable
-fun EmptyState(onSelectClick: () -> Unit) {
+fun EmptyState(onSelectClick: () -> Unit, onCollageClick: () -> Unit) {
     Column(
         modifier = Modifier.fillMaxSize(),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -912,6 +1284,17 @@ fun EmptyState(onSelectClick: () -> Unit) {
             modifier = Modifier.padding(horizontal = 32.dp)
         ) {
             Text(stringResource(R.string.select_image), fontSize = 18.sp)
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // 拼图入口：多张图自由摆放
+        OutlinedButton(
+            onClick = onCollageClick,
+            shape = RoundedCornerShape(50),
+            modifier = Modifier.padding(horizontal = 32.dp)
+        ) {
+            Text(stringResource(R.string.action_collage), fontSize = 18.sp)
         }
     }
 }

@@ -40,7 +40,7 @@ data class CaptionPreset(
 )
 
 /** 应用内页面：不引入导航组件，用状态切换 */
-enum class AppScreen { FRAME, SETTINGS }
+enum class AppScreen { FRAME, SETTINGS, COLLAGE }
 
 /** 相框界面 UI 状态 */
 data class FrameUiState(
@@ -70,6 +70,12 @@ data class FrameUiState(
     val renderedScale: Float = DEFAULT_MAIN_SCALE,    // 当前 frameBitmap 实际渲染时对应的 mainScale
     val exportFormat: ExportFormat = ExportFormat.JPG,  // 导出图片格式规则（PNG/JPG）
     val exportFullRes: Boolean = false,       // 是否按原图分辨率导出（保存时全分辨率重新合成）
+    val collagePhotos: List<CollagePhoto> = emptyList(),  // 拼图各槽位与其预览位图（槽位固定，序号即摆放位置）
+    val collageLayout: CollageLayout = CollageLayout.THREE,  // 拼图版式：1主2辅 或 四宫格
+    val collageRatio: CollageRatio = CollageRatio.SQUARE,  // 拼图画幅比例
+    val collagePlate: CollagePlate = CollagePlate.WHITE,   // 拼图底板与配套水印墨色
+    val collageSelectedSlot: Int? = null,                  // 拼图当前选中的槽位
+    val collageExifStamp: Int = 0,  // 主图 EXIF 重读完成的计数：EXIF 本身不在状态里，靠它触发拼图水印重绘
     val isLoading: Boolean = false,           // 是否正在加载/保存
     val messageResId: Int? = null,            // 一次性提示消息的字符串资源 ID
     val messageArgs: List<String> = emptyList()  // 提示消息的格式化参数（如格式名称）。用 List 而非 Array：data class 对数组按引用比较，会让 StateFlow 的相等性判断失真
@@ -97,6 +103,12 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
      * 避免用户在压缩过程中改动参数触发重渲染、把仍在写入的位图回收导致崩溃
      */
     private var savingBitmap: Bitmap? = null
+
+    /** 拼图主图（0 号槽位）的 EXIF：水印行与日期文案都取自主图 */
+    private var collageExif: ShotInfo = ShotInfo()
+
+    /** 拼图解码任务：新导入前取消旧任务 */
+    private var collageDecodeJob: Job? = null
 
     init {
         // 偏好读取、字体解析、SAF 授权查询都是磁盘/ binder IO，
@@ -568,6 +580,297 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(messageResId = null, messageArgs = emptyList()) }
     }
 
+    // ==================== 拼图 ====================
+
+    /** 进入拼图页 */
+    fun openCollage() {
+        _uiState.update { it.copy(screen = AppScreen.COLLAGE) }
+    }
+
+    /** 退出拼图页，回到相框页 */
+    fun closeCollage() {
+        _uiState.update { it.copy(screen = AppScreen.FRAME) }
+    }
+
+    /** 拼图多选图片：按空槽位顺序填入（先选的是主图），满槽或解码失败的图片跳过 */
+    fun onCollageImagesPicked(uris: List<Uri>) {
+        val app = getApplication<Application>()
+        val current = _uiState.value.collagePhotos                 // 已占用槽位的图片
+        val slotCount = _uiState.value.collageLayout.slotCount     // 当前版式的格子数
+        val free = (0 until slotCount).filter { slot ->            // 还没放图的槽位
+            current.none { it.slot == slot }
+        }
+        val pending = uris.distinct().take(free.size)              // 去重并按空槽数量截断
+        if (pending.isEmpty()) {                                   // 没选图或槽位已满
+            _uiState.update {
+                it.copy(messageResId = R.string.collage_max_photos, messageArgs = listOf(slotCount.toString()))
+            }
+            return
+        }
+        collageDecodeJob?.cancel()  // 取消上一次未完成的导入，避免结果错序
+        collageDecodeJob = viewModelScope.launch {
+            restoreJob?.join()  // 等启动期偏好恢复完成，避免按默认字体绘制水印
+            _uiState.update { it.copy(isLoading = true) }
+            // 逐张解码到预览尺寸（IO 线程），失败的图片直接跳过
+            val decoded = mutableListOf<Pair<Uri, Bitmap>>()
+            withContext(Dispatchers.IO) {
+                pending.forEach { uri ->
+                    if (!isActive) return@withContext  // 任务已取消则停止继续解码
+                    loadBitmapFromUri(app, uri, COLLAGE_PREVIEW_LONG_SIDE, capToTarget = true)
+                        ?.let { decoded += uri to it }
+                }
+            }
+            // 任务被取消时回收已解码位图并放弃本次导入
+            if (!coroutineContext.isActive) {
+                decoded.forEach { it.second.recycle() }
+                return@launch
+            }
+            if (decoded.isEmpty()) {
+                _uiState.update { it.copy(isLoading = false, messageResId = R.string.load_failed) }
+                return@launch
+            }
+            // 解码期间可能删过图或切换过版式，这里按"当下"的空格子重新分配，避免占进已不存在的格
+            val now = _uiState.value
+            val freeNow = (0 until now.collageLayout.slotCount).filter { slot ->   // 当前版式仍然空着的格子
+                now.collagePhotos.none { it.slot == slot }
+            }
+            val slots = freeNow.take(decoded.size)
+            decoded.drop(slots.size).forEach { it.second.recycle() }  // 没分到格子的图片当场回收
+            if (slots.isEmpty()) {                                   // 解码这段时间里格子被占满
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        messageResId = R.string.collage_max_photos,
+                        messageArgs = listOf(now.collageLayout.slotCount.toString())
+                    )
+                }
+                return@launch
+            }
+            val added = decoded.take(slots.size).mapIndexed { index, pair ->
+                CollagePhoto(slots[index], pair.first, pair.second)
+            }
+            _uiState.update {
+                it.copy(
+                    collagePhotos = (it.collagePhotos + added).sortedBy { photo -> photo.slot },  // 按槽位排序保持可读
+                    collageSelectedSlot = added.first().slot,   // 选中刚填入的第一格便于继续操作
+                    isLoading = false
+                )
+            }
+            refreshCollageExif()  // 主图可能刚建立，重读其 EXIF
+        }
+    }
+
+    /** 重读主图 EXIF：拼图的水印行与日期文案始终跟随主图（最小槽位） */
+    private fun refreshCollageExif() {
+        val app = getApplication<Application>()
+        val uri = _uiState.value.collagePhotos.minByOrNull { it.slot }?.uri
+        viewModelScope.launch(Dispatchers.IO) {
+            collageExif = if (uri == null) ShotInfo() else readExifInfo(app, uri)
+            // EXIF 是普通字段而非状态，读完后计数 +1 让拼图页重新组合，水印行才会换成新主图的内容
+            _uiState.update { it.copy(collageExifStamp = it.collageExifStamp + 1) }
+        }
+    }
+
+    /**
+     * 拼图当前应绘制的水印参数：文本行取自主图 EXIF，风格跟随相框页选中的风格
+     * 自定义水印、拍摄时间开关、天数文案及其字体格式、统一风格、导入字体因此全部与相框共用一套设置
+     * 绘制与保存都调用这里，保证预览和导出一致
+     */
+    fun collageWatermark(): CollageWatermark {
+        val style = _uiState.value.style  // 相框页当前风格（渐变/白框/暗色/无框）
+        val wm = CollageWatermark(
+            lines = watermarkLinesFor(collageExif, style),  // 该风格的水印文本行
+            caption = captionFor(collageExif),  // 日期文案行与字体格式
+            unify = isUnified(style),  // 该风格是否启用统一水印风格
+            typeface = customTypeface  // 已导入字体
+        )
+        // 色带高度按真实文本与字体度量现量，文字越少照片能占的高度越大
+        return wm.copy(band = collageWatermarkBand(_uiState.value.collageRatio, wm))
+    }
+
+    /** 点按画布选中某格，传 null 取消选中 */
+    fun onCollageSlotTapped(slot: Int?) {
+        if (_uiState.value.collageSelectedSlot == slot) return  // 重复选中不处理
+        _uiState.update { it.copy(collageSelectedSlot = slot) }
+    }
+
+    /** 逐帧更新某格的照片参数（缩放/平移），空格子忽略 */
+    private fun updateCollagePhoto(slot: Int, block: (CollagePhoto) -> CollagePhoto) {
+        _uiState.update { state ->
+            if (state.collagePhotos.none { it.slot == slot }) return@update state  // 格子已空
+            state.copy(collagePhotos = state.collagePhotos.map { if (it.slot == slot) block(it) else it })
+        }
+    }
+
+    /**
+     * 双指捏合缩放某格的裁切窗口
+     * @param factor 相对上一帧的倍数
+     */
+    fun zoomCollage(slot: Int, factor: Float) {
+        if (!factor.isFinite() || factor == 1f) return  // 无变化或异常倍数
+        updateCollagePhoto(slot) { it.zoomedBy(factor) }
+    }
+
+    /**
+     * 拖动平移某格的裁切窗口
+     * @param dxFrac 手指水平位移占画幅宽的比例
+     * @param dyFrac 手指垂直位移占画幅高的比例
+     * @param band 绘制该帧用的水印带比例，保证平移换算与画面完全同源
+     */
+    fun panCollage(slot: Int, dxFrac: Float, dyFrac: Float, band: Float) {
+        if (dxFrac == 0f && dyFrac == 0f) return  // 没有位移
+        val layout = _uiState.value.collageLayout  // 平移换算按当前版式的格子尺寸，四宫格与三格格子大小不同
+        updateCollagePhoto(slot) { it.pannedBy(dxFrac, dyFrac, layout, band) }
+    }
+
+    /** 还原某格的裁切：缩放与平移回到居中铺满 */
+    fun resetCollageCrop(slot: Int) {
+        updateCollagePhoto(slot) { it.resetCrop() }
+    }
+
+    /** 给指定槽位放图（不存在则新增，已存在则替换），并回收被换下的预览位图 */
+    private fun setCollagePhoto(slot: Int, uri: Uri, bitmap: Bitmap) {
+        val replaced = _uiState.value.collagePhotos.firstOrNull { it.slot == slot }?.bitmap
+        _uiState.update { state ->
+            val next = state.collagePhotos.filter { it.slot != slot } + CollagePhoto(slot, uri, bitmap)
+            state.copy(
+                collagePhotos = next.sortedBy { it.slot },
+                collageSelectedSlot = slot,  // 操作完停在这格，方便连续换图
+                isLoading = false
+            )
+        }
+        replaced?.let { scheduleRecycle(it) }  // 延迟回收，避免当前帧仍在绘制
+        if (slot == 0) refreshCollageExif()     // 主图换了，水印行要跟着重读
+    }
+
+    /** 替换选中格的图片：解码失败时保留原图并提示 */
+    fun replaceCollagePhoto(uri: Uri) {
+        val slot = _uiState.value.collageSelectedSlot ?: return  // 没选中格子
+        val app = getApplication<Application>()
+        collageDecodeJob?.cancel()  // 与批量导入共用取消逻辑，保证只有最后一次结果生效
+        collageDecodeJob = viewModelScope.launch {
+            restoreJob?.join()  // 等偏好恢复完成，避免按默认字体绘制水印
+            _uiState.update { it.copy(isLoading = true) }
+            val bitmap = withContext(Dispatchers.IO) {
+                loadBitmapFromUri(app, uri, COLLAGE_PREVIEW_LONG_SIDE, capToTarget = true)
+            }
+            if (bitmap == null) {
+                _uiState.update { it.copy(isLoading = false, messageResId = R.string.load_failed) }
+                return@launch
+            }
+            setCollagePhoto(slot, uri, bitmap)
+        }
+    }
+
+    /** 把选中格设为主图：与 0 号槽位互换图片，主图为空时直接挪过去 */
+    fun onCollageSwapWithMain(slot: Int) {
+        if (slot == 0) return  // 已经是主图
+        _uiState.update { state ->
+            val picked = state.collagePhotos.firstOrNull { it.slot == slot } ?: return@update state
+            val main = state.collagePhotos.firstOrNull { it.slot == 0 }
+            // 两张图只是换槽位序号，位图对象本身不动，因此不涉及回收
+            val next = state.collagePhotos.mapNotNull { photo ->
+                when (photo.slot) {
+                    slot -> main?.copy(slot = slot)  // 选中格让给主图（主图为空则该格变空）
+                    0 -> picked.copy(slot = 0)        // 主图位置放入选中格
+                    else -> photo                     // 另一张辅图不受影响
+                }
+            }
+            state.copy(collagePhotos = next.sortedBy { it.slot }, collageSelectedSlot = 0)
+        }
+        refreshCollageExif()  // 主图换了，水印行要跟着重读
+    }
+
+    /** 移除某格图片并回收其预览位图 */
+    fun onCollagePhotoRemoved(slot: Int) {
+        val removed = _uiState.value.collagePhotos.firstOrNull { it.slot == slot } ?: return
+        _uiState.update { state ->
+            val next = state.collagePhotos.filter { it.slot != slot }  // 去掉该格
+            state.copy(
+                collagePhotos = next,
+                // 只有所选格被删时才改选，否则保持当前选中不变
+                collageSelectedSlot = if (state.collageSelectedSlot == slot) next.minByOrNull { it.slot }?.slot else state.collageSelectedSlot
+            )
+        }
+        scheduleRecycle(removed.bitmap)  // 延迟回收，避免当前帧仍在绘制
+        refreshCollageExif()             // 主图被删时主图换成剩下最小槽位
+    }
+
+    /** 切换拼图画幅比例 */
+    fun onCollageRatioChanged(ratio: CollageRatio) {
+        if (_uiState.value.collageRatio == ratio) return  // 重复选择不处理
+        _uiState.update { it.copy(collageRatio = ratio) }
+    }
+
+    /** 切换拼图底板（同时切换水印墨色） */
+    fun onCollagePlateChanged(plate: CollagePlate) {
+        if (_uiState.value.collagePlate == plate) return  // 重复选择不处理
+        _uiState.update { it.copy(collagePlate = plate) }
+    }
+
+    /**
+     * 切换拼图版式（1 主 2 辅 / 四宫格）
+     * 格子变少时超出容量的槽位连同位图一起丢弃，0 号格（供水印 EXIF 的那格）永远保留
+     */
+    fun onCollageLayoutChanged(layout: CollageLayout) {
+        val current = _uiState.value                                  // 切换瞬间的状态快照
+        if (current.collageLayout == layout) return                   // 重复选择不处理
+        val kept = current.collagePhotos.filter { it.slot < layout.slotCount }        // 新版式仍然存在的格子
+        val dropped = current.collagePhotos.filter { it.slot >= layout.slotCount }.map { it.bitmap }  // 越界格子的位图
+        _uiState.update { state ->
+            state.copy(
+                collageLayout = layout,
+                collagePhotos = kept,
+                // 选中的格子被裁掉时改选剩下最小的格子，否则保持当前选中
+                collageSelectedSlot = state.collageSelectedSlot?.takeIf { it < layout.slotCount }
+                    ?: kept.minByOrNull { it.slot }?.slot
+            )
+        }
+        dropped.forEach { scheduleRecycle(it) }  // 延迟回收，避免当前帧仍在绘制
+    }
+
+    /**
+     * 保存拼图：按画布尺寸重新解码每格（不受预览 1024 限制），合成后写入相册或自定义目录
+     * 单格解码失败时退回该格的预览位图，保证保存总能完成
+     */
+    fun saveCollage() {
+        val state = _uiState.value
+        val photos = state.collagePhotos  // 当前槽位
+        if (photos.isEmpty()) return  // 没有图片不保存
+        val app = getApplication<Application>()
+        val format = state.exportFormat  // 导出格式
+        val treeUri = state.saveTreeUri  // 自定义目录，null 表示系统相册
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true) }
+            // 保存瞬间取一份水印快照，避免与设置页最新值不一致
+            val wm = collageWatermark()
+            val fresh = mutableListOf<Bitmap>()  // 本次新解码的导出位图，保存后统一回收
+            val exportPhotos = withContext(Dispatchers.IO) {
+                photos.map { photo ->
+                    val full = loadBitmapFromUri(app, photo.uri, COLLAGE_EXPORT_LONG_SIDE, capToTarget = true)
+                    if (full == null || full === photo.bitmap) photo else {  // 解码失败则沿用预览位图
+                        fresh += full
+                        photo.copy(bitmap = full)
+                    }
+                }
+            }
+            val composed = withContext(Dispatchers.IO) {
+                createCollage(exportPhotos, state.collageLayout, state.collageRatio, state.collagePlate, wm)
+            }
+            val ok = withContext(Dispatchers.IO) { saveComposedImage(app, composed, format, treeUri) }
+            // 回收导出临时位图与合成图：预览位图仍显示在界面上，不能在这里回收
+            withContext(Dispatchers.IO) { fresh.forEach { it.recycle() } }
+            composed.recycle()
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    messageResId = if (ok) R.string.save_success else R.string.save_failed,
+                    messageArgs = listOf(format.label)
+                )
+            }
+        }
+    }
+
     // 重新渲染相框（透明度、大小、旋转、风格或水印变化时调用）
     // refreshThumbs=false 时跳过风格预览条重算（仅切换风格的场景成立：缩略图与选中风格无关）
     private fun reRenderFrame(refreshThumbs: Boolean = true) {
@@ -584,26 +887,36 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
 
     // 确定指定风格实际生效的水印文本（自定义水印、时间开关与日期文案优先规则在各风格内部处理）
     private fun resolveWatermark(style: FrameStyle): List<String> =
+        watermarkLinesFor(exifInfo, style)
+
+    // 按给定拍摄信息拼装水印文本：相框用主图 EXIF，拼图用第一张图的 EXIF，逻辑完全共用
+    private fun watermarkLinesFor(info: ShotInfo, style: FrameStyle): List<String> =
         buildWatermarkLines(
-            exifInfo,  // EXIF 信息
+            info,  // 拍摄信息
             style,  // 风格
             _uiState.value.customWatermark,  // 自定义水印
             _uiState.value.showShotTime,  // 展示拍摄时间
-            resolveDayCaption()  // 日期文案（未启用时为 null）
+            dayCaptionFor(info)  // 日期文案（未启用时为 null）
         )
 
     // 计算当前生效的日期文案：开关关闭、当前配置未设置起始日期或照片无拍摄时间时返回 null
-    private fun resolveDayCaption(): String? {
+    private fun resolveDayCaption(): String? = dayCaptionFor(exifInfo)
+
+    // 按给定拍摄信息计算日期文案
+    private fun dayCaptionFor(info: ShotInfo): String? {
         val state = _uiState.value
         if (!state.dayCountEnabled) return null  // 开关关闭不生成
         val preset = state.captionPresets[state.captionPresetIndex]  // 当前选中的配置
         val start = preset.start ?: return null  // 未设置起始日期不生成
-        return buildDayCountCaption(exifInfo, start, preset.text, preset.yearMonthDay)  // 天数或年月日模板替换
+        return buildDayCountCaption(info, start, preset.text, preset.yearMonthDay)  // 天数或年月日模板替换
     }
 
     // 计算当前生效的日期文案及其字体格式，供渲染端按文本匹配应用样式
-    private fun resolveCaption(): CaptionLine? {
-        val text = resolveDayCaption() ?: return null
+    private fun resolveCaption(): CaptionLine? = captionFor(exifInfo)
+
+    // 按给定拍摄信息生成文案行（含字体格式）
+    private fun captionFor(info: ShotInfo): CaptionLine? {
+        val text = dayCaptionFor(info) ?: return null
         val preset = _uiState.value.captionPresets[_uiState.value.captionPresetIndex]  // 当前选中的配置
         return CaptionLine(
             text = text,
@@ -702,5 +1015,6 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.value.originalBitmap?.recycle()
         if (savingBitmap !== _uiState.value.frameBitmap) _uiState.value.frameBitmap?.recycle()
         _uiState.value.styleThumbs.forEach { it.bitmap.recycle() }  // 释放各风格缩略图
+        _uiState.value.collagePhotos.forEach { it.bitmap.recycle() }  // 释放拼图各槽位的预览位图
     }
 }

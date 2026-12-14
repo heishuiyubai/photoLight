@@ -37,7 +37,9 @@ class MainActivity : ComponentActivity() {
     /** 从 VIEW / SEND 两种入口取出图片 Uri：VIEW 取 data，SEND 取 EXTRA_STREAM */
     private fun resolveImageUri(intent: Intent?): Uri? {
         val uri = when (intent?.action) {
-            Intent.ACTION_SEND -> runCatching { intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java) }.getOrNull()
+            // 旧版 getParcelableExtra(String) 全版本可用，minSdk 29 不能直接用 33+ 的类型化重载
+            @Suppress("DEPRECATION")
+            Intent.ACTION_SEND -> runCatching { intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri }.getOrNull()
             else -> intent?.data
         }
         // 只接受可被 ContentResolver 读取的本地图片地址

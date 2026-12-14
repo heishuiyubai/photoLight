@@ -526,7 +526,7 @@ private fun createOverlayFrame(source: Bitmap, watermarkLines: List<String>, rot
     canvas.drawBitmap(rotated, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
 
     // 照片之上直接绘制底部居中的白色文字
-    drawOverlayWatermark(canvas, W, H, watermarkLines, caption, unifyWatermark, customTypeface)
+    drawStackedWatermark(canvas, W, H, watermarkLines, caption, unifyWatermark, customTypeface)
 
     // 回收临时旋转图（若不是原图）
     if (rotated !== source) rotated.recycle()
@@ -535,26 +535,19 @@ private fun createOverlayFrame(source: Bitmap, watermarkLines: List<String>, rot
 }
 
 /**
- * 绘制无框风格水印：各行底部居中、自下向上堆叠，白色文字配柔和投影
- * 字号与透明度按行的角色分层：日期文案 > 标题 > 拍摄时间与参数
- * @param unifyWatermark 是否统一各行的字体格式、字间距与透明度
- * @param customTypeface 用户导入的字体，null 表示使用系统字体
+ * 按行的角色准备底部堆叠水印的画笔：字号、字体、字距与透明度
+ * 绘制与量高都走这里，保证「量出来的高度」与「画出来的高度」永远一致
+ * @param shortSide 尺寸基准（画布短边像素）
+ * @param inkColor 文字颜色
+ * @param shadowColor 投影颜色，透明度为 0 时不加投影
  */
-private fun drawOverlayWatermark(canvas: Canvas, W: Int, H: Int, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?) {
-    // 无文字时不绘制
-    if (lines.isEmpty()) return
-
-    // 画布短边为尺寸基准，保证横图与竖图的文字大小观感一致
-    val shortSide = min(W.toFloat(), H.toFloat())  // 画布短边长度
-    val bottomPad = shortSide * OVERLAY_BOTTOM_PAD_RATIO  // 文字区距底边的留白
-    val lineGap = shortSide * OVERLAY_LINE_GAP_RATIO  // 行间距
-    val shadowBlur = shortSide * OVERLAY_SHADOW_BLUR_RATIO  // 文字投影模糊半径
-    val shadowOffset = shortSide * OVERLAY_SHADOW_OFFSET_RATIO  // 文字投影下移量
-
+private fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float, inkColor: Int, shadowColor: Int): List<Paint> {
     // 柔和基础字体：细体无衬线，导入字体存在时以导入字体为准
     val base = overlayBaseTypeface(customTypeface)
     // 统一风格时的共用字体（存在文案则套用其斜体/加粗）
     val unified = styledTypeface(base, caption?.style ?: CaptionStyle())
+    val shadowBlur = shortSide * OVERLAY_SHADOW_BLUR_RATIO  // 文字投影模糊半径
+    val shadowOffset = shortSide * OVERLAY_SHADOW_OFFSET_RATIO  // 文字投影下移量
 
     // 末行是否拍摄时间行：日期文案位于倒数第二行时，末行为额外的时间行
     val lastIndex = lines.lastIndex  // 末行下标
@@ -562,13 +555,13 @@ private fun drawOverlayWatermark(canvas: Canvas, W: Int, H: Int, lines: List<Str
     val timeIndex = if (lines.size >= 3 && captionIndex == lastIndex - 1) lastIndex else -1  // 拍摄时间行下标
 
     // 逐行准备画笔，字号、字体、字距与透明度都由行的角色决定
-    val paints = lines.mapIndexed { i, line ->
+    return lines.mapIndexed { i, line ->
         val isBrand = i == 0  // 首行为品牌/标题行
         // 日期文案行：文本与文案一致时改用用户设置的字体格式
         val captionStyle = caption?.takeIf { it.text == line }?.style
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER  // 底部居中排版
-            color = Color.WHITE  // 白色文字
+            color = inkColor  // 墨色（深底白字、浅底深字）
             // 字号比例：单行铺满时最大，其次日期文案与标题，时间与参数最小
             val sizeRatio = when {
                 lines.size == 1 -> OVERLAY_TEXT_SINGLE_RATIO  // 单行版式
@@ -595,10 +588,55 @@ private fun drawOverlayWatermark(canvas: Canvas, W: Int, H: Int, lines: List<Str
                 isBrand -> OVERLAY_ALPHA_BRAND  // 标题行次之
                 else -> OVERLAY_ALPHA_SECONDARY  // 时间与参数行略淡
             }
-            // 柔和投影：照片亮暗不可控，靠阴影保证白字可读
-            setShadowLayer(shadowBlur, 0f, shadowOffset, Color.argb(OVERLAY_SHADOW_ALPHA, 0, 0, 0))
+            // 柔和投影：照片亮暗不可控时靠晕染保证可读；投影完全透明则跳过（浅色底板无需投影）
+            if (Color.alpha(shadowColor) > 0) {
+                setShadowLayer(shadowBlur, 0f, shadowOffset, shadowColor)
+            }
         }
     }
+}
+
+/**
+ * 量出底部堆叠水印从画布底边到最高一行文字顶边的距离（像素）
+ * 与 drawStackedWatermark 用同一套画笔和同一套自下而上的排布公式，所以量出的高度即实际占用高度
+ * 拼图据此只留刚好够的色带，避免照片与文字之间出现大片空白
+ * @param H 画布高度像素
+ * @param shortSide 尺寸基准（画布短边像素）
+ * @return 水印占用的像素高度；无文字时返回 0
+ */
+internal fun measureStackedWatermarkHeight(H: Int, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float): Float {
+    if (lines.isEmpty()) return 0f  // 没有文字就不占位
+    val bottomPad = shortSide * OVERLAY_BOTTOM_PAD_RATIO  // 文字区距底边的留白
+    val lineGap = shortSide * OVERLAY_LINE_GAP_RATIO  // 行间距
+    val paints = stackedWatermarkPaints(lines, caption, unifyWatermark, customTypeface, shortSide, Color.WHITE, Color.TRANSPARENT)
+    var nextBottom = H - bottomPad  // 上一行（更靠下）的顶边位置
+    for (i in paints.indices.reversed()) {
+        if (lines[i].isEmpty()) continue  // 空行与绘制端同样跳过，不计入高度
+        val fm = paints[i].fontMetrics  // 字体度量
+        val baseline = nextBottom - fm.descent  // 让行底对齐到 nextBottom 的基线
+        nextBottom = baseline + fm.ascent - lineGap  // 顶边减去行距即为再上一行的可用底边
+    }
+    // 循环末尾多减了一个行距，回到最高行的顶边后再算距底高度
+    return (H - (nextBottom + lineGap)).coerceAtLeast(0f)
+}
+
+/**
+ * 绘制底部居中堆叠的水印文字：各行自下向上排布，字号与透明度按行的角色分层
+ * 无框风格与拼图共用这一套排版，差别只在墨色与投影（浅色底板用深色墨、无需投影）
+ * @param inkColor 文字颜色
+ * @param shadowColor 投影颜色，透明度为 0 时不绘制投影
+ * @param unifyWatermark 是否统一各行的字体格式、字间距与透明度
+ * @param customTypeface 用户导入的字体，null 表示使用系统细体
+ */
+internal fun drawStackedWatermark(canvas: Canvas, W: Int, H: Int, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, inkColor: Int = Color.WHITE, shadowColor: Int = Color.argb(OVERLAY_SHADOW_ALPHA, 0, 0, 0)) {
+    // 无文字时不绘制
+    if (lines.isEmpty()) return
+
+    // 画布短边为尺寸基准，保证横图与竖图的文字大小观感一致
+    val shortSide = min(W.toFloat(), H.toFloat())  // 画布短边长度
+    val bottomPad = shortSide * OVERLAY_BOTTOM_PAD_RATIO  // 文字区距底边的留白
+    val lineGap = shortSide * OVERLAY_LINE_GAP_RATIO  // 行间距
+    val paints = stackedWatermarkPaints(lines, caption, unifyWatermark, customTypeface, shortSide, inkColor, shadowColor)
 
     // 自底向上排布：末行贴住底部留白，其余行按各自行高依次上移
     var nextBottom = H - bottomPad  // 上一行（更靠下）的顶边位置
