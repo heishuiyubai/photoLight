@@ -9,6 +9,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.net.Uri
+import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -42,8 +43,17 @@ private const val BAND_MAX = 0.34f
 /** 主图栏占格子区宽度的比例，剩下的给右侧两张辅图 */
 private const val SLOT_MAIN_SHARE = 0.64f
 
-/** 单格裁切窗口的最大放大倍数：再大预览位图（长边 1024）会明显发虚 */
+/** 单格画面的最大放大倍数：再大预览位图（长边 1024）会明显发虚 */
 const val COLLAGE_MAX_ZOOM = 4f
+
+/** 单格画面的最小倍数：小于 1 时画面整体缩到格子内部，四周露出底板 */
+const val COLLAGE_MIN_ZOOM = 0.5f
+
+/** 画面中心相对格子宽（或高）的下界：-0.5 表示整张画面刚好完全拖出左（上）边界 */
+private const val PAN_LIMIT_MIN = -0.5f
+
+/** 画面中心相对格子宽（或高）的上界：1.5 表示整张画面刚好完全拖出右（下）边界 */
+private const val PAN_LIMIT_MAX = 1.5f
 
 /**
  * 拼图版式：槽位数量与格子的摆法
@@ -79,10 +89,11 @@ data class CollageSlotRect(val x: Float, val y: Float, val w: Float, val h: Floa
 
 /**
  * 槽位与已解码位图的配对：界面绘制与导出都直接用这份数据
- * zoom/pan 全部相对格子归一化，与位图分辨率无关，所以 1024 预览和 2048 导出裁到同一块画面
- * @param zoom 裁切窗口相对铺满格子的基准窗再放大的倍数，1 表示刚好铺满不放大
- * @param panX 裁切窗口在基准窗水平行程上的位置，0 贴左、0.5 居中、1 贴右
- * @param panY 裁切窗口在基准窗垂直行程上的位置，0 贴上、0.5 居中、1 贴下
+ * zoom/pan 全部相对格子归一化，与位图分辨率无关，所以 1024 预览和 2048 导出的画面位置大小完全一致
+ * 移动不锁在格子内：画面按自身比例摆放，既能拖出格子也能缩得比格子小，露出来的部分就是底板颜色
+ * @param zoom 画面相对"刚好铺满格子"那档尺寸的倍数，1 为铺满，小于 1 四周开始露底板
+ * @param panX 画面中心在格子宽度上的位置，0.5 居中，可拖到 0..1 之外直到整张图移出格子
+ * @param panY 画面中心在格子高度上的位置，0.5 居中，可拖到 0..1 之外直到整张图移出格子
  */
 data class CollagePhoto(
     val slot: Int,
@@ -92,29 +103,28 @@ data class CollagePhoto(
     val panX: Float = 0.5f,
     val panY: Float = 0.5f
 ) {
-    /** 捏合缩放：倍数连乘并夹在 [1, COLLAGE_MAX_ZOOM]，缩回 1 时平移自动失效 */
+    /** 捏合缩放：倍数连乘并夹在 [COLLAGE_MIN_ZOOM, COLLAGE_MAX_ZOOM]，缩放下界允许画面整体小于格子 */
     fun zoomedBy(factor: Float): CollagePhoto = copy(
-        zoom = (zoom * factor).coerceIn(1f, COLLAGE_MAX_ZOOM)
+        zoom = (zoom * factor).coerceIn(COLLAGE_MIN_ZOOM, COLLAGE_MAX_ZOOM)
     )
 
     /**
-     * 平移裁切窗口
-     * @param dxFrac 手指水平位移占画幅宽的比例（向右为正）
-     * @param dyFrac 手指垂直位移占画幅高的比例（向下为正）
+     * 自由平移画面：与手指位移 1:1 跟手，不限制在格子内
+     * @param dxFrac 手指水平位移占画幅宽的比例（向右为正，画面同向移动）
+     * @param dyFrac 手指垂直位移占画幅高的比例（向下为正，画面同向移动）
      * @param layout 当前版式，决定格子的实际尺寸
      * @param band 当前水印带占画幅高的比例，决定格子的实际高度
      */
     fun pannedBy(dxFrac: Float, dyFrac: Float, layout: CollageLayout, band: Float): CollagePhoto {
-        val travel = 1f - 1f / zoom                        // 窗口可移动的行程占基准窗的比例
-        if (travel <= 0.001f) return this                   // 未放大时没有移动余地
         val rect = collageSlotRect(layout, slot, band)      // 该格的归一化矩形
         return copy(
-            panX = (panX - dxFrac / (rect.w * travel)).coerceIn(0f, 1f),  // 画面跟手向右，窗口就向左
-            panY = (panY - dyFrac / (rect.h * travel)).coerceIn(0f, 1f)
+            // 位移换算成占格子宽度的比例后直接累加到中心点，所以拖动速度与手指完全一致
+            panX = (panX + dxFrac / rect.w).coerceIn(PAN_LIMIT_MIN, PAN_LIMIT_MAX),
+            panY = (panY + dyFrac / rect.h).coerceIn(PAN_LIMIT_MIN, PAN_LIMIT_MAX)
         )
     }
 
-    /** 还原该格的裁切窗口到居中铺满 */
+    /** 还原该格的画面：回到居中铺满格子 */
     fun resetCrop(): CollagePhoto = copy(zoom = 1f, panX = 0.5f, panY = 0.5f)
 }
 
@@ -192,45 +202,41 @@ fun CollageSlotRect.toPixelRect(W: Float, H: Float): RectF =
     RectF(x * W, y * H, (x + w) * W, (y + h) * H)  // 横纵各按自己的轴向缩放
 
 /**
- * 算出铺满格子且不拉伸变形的最小裁切窗（cover 基准窗）
- * 源图更宽就取满高左右裁，更高就取满宽上下裁
- * @return 基准窗的像素矩形；位图或格子尺寸异常时返回 null
+ * 算出画面按自身比例刚好铺满格子时的绘制矩形（cover 基准）
+ * 宽图按等高取满格高、高图按等宽取满格宽，另一个方向必然溢出，溢出部分由格子的裁切区剪掉
+ * @return 铺满格子时的绘制矩形（画布像素，居中于格子）；位图或格子尺寸异常时返回 null
  */
-private fun coverRect(bmp: Bitmap, dstW: Float, dstH: Float): Rect? {
+private fun coverDstRect(bmp: Bitmap, cell: RectF): RectF? {
     if (bmp.isRecycled || bmp.width == 0 || bmp.height == 0) return null  // 已回收或空位图
-    if (dstW <= 0f || dstH <= 0f) return null                             // 零尺寸格子
-    val dstRatio = dstW / dstH                                            // 目标宽高比
-    val srcRatio = bmp.width.toFloat() / bmp.height                       // 源图宽高比
-    return if (srcRatio > dstRatio) {                                     // 源图更宽：左右各裁一点
-        val sw = (bmp.height * dstRatio).roundToInt().coerceIn(1, bmp.width)
-        Rect((bmp.width - sw) / 2, 0, (bmp.width + sw) / 2, bmp.height)
-    } else {                                                              // 源图更高：上下各裁一点
-        val sh = (bmp.width / dstRatio).roundToInt().coerceIn(1, bmp.height)
-        Rect(0, (bmp.height - sh) / 2, bmp.width, (bmp.height + sh) / 2)
-    }
+    if (cell.width() <= 0f || cell.height() <= 0f) return null            // 零尺寸格子
+    val scale = max(cell.width() / bmp.width, cell.height() / bmp.height) // 两个方向都盖住格子的那档缩放
+    val dstW = bmp.width * scale                                          // 画面绘制宽
+    val dstH = bmp.height * scale                                         // 画面绘制高
+    return RectF(
+        cell.centerX() - dstW / 2f, cell.centerY() - dstH / 2f,
+        cell.centerX() + dstW / 2f, cell.centerY() + dstH / 2f
+    )
 }
 
 /**
- * 按缩放与平移算出最终源矩形：先在基准窗内缩小窗口（放大画面），再沿可移动行程滑动
- * zoom 为 1 时窗口就等于基准窗，平移参数自然失效
- * @return 实际采样用的源矩形；尺寸异常时返回 null 表示这格不画
+ * 按缩放与平移算出画面最终的绘制矩形与整图采样区
+ * zoom 只改画面大小（以画面中心为锚点），pan 只改中心位置，两者都不裁图，所以任何时候拖得动
+ * @return 源矩形（整张位图）与目标矩形；尺寸异常时返回 null 表示这格不画
  */
-private fun cropSource(photo: CollagePhoto, dstW: Float, dstH: Float): Rect? {
-    val base = coverRect(photo.bitmap, dstW, dstH) ?: return null         // 铺满格子的基准窗
-    val zoom = photo.zoom.coerceIn(1f, COLLAGE_MAX_ZOOM)                  // 兜住越界的倍数
-    if (zoom <= 1.001f) return base                                       // 未放大即用基准窗
-    val winW = (base.width() / zoom).roundToInt().coerceIn(1, base.width())   // 窗口宽（源像素）
-    val winH = (base.height() / zoom).roundToInt().coerceIn(1, base.height()) // 窗口高（源像素）
-    // 窗口左上角在基准窗剩余行程内按 pan 定位；夹在 [base.left, base.right - winW] 保证窗口不越界
-    val left = (base.left + (base.width() - winW) * photo.panX.coerceIn(0f, 1f)).roundToInt()
-        .coerceIn(base.left, base.right - winW)
-    val top = (base.top + (base.height() - winH) * photo.panY.coerceIn(0f, 1f)).roundToInt()
-        .coerceIn(base.top, base.bottom - winH)
-    return Rect(left, top, left + winW, top + winH)
+private fun collagePlacement(photo: CollagePhoto, cell: RectF): Pair<Rect, RectF>? {
+    val base = coverDstRect(photo.bitmap, cell) ?: return null            // 刚好铺满格子时的绘制矩形
+    val zoom = photo.zoom.coerceIn(COLLAGE_MIN_ZOOM, COLLAGE_MAX_ZOOM)    // 兜住越界的倍数
+    val dstW = base.width() * zoom                                        // 实际绘制宽
+    val dstH = base.height() * zoom                                       // 实际绘制高
+    // panX/panY 是画面中心相对格子宽高的大小，0.5 居中；超出 [0,1] 即把画面拖出格子、露出底板
+    val centerX = cell.left + (photo.panX.coerceIn(PAN_LIMIT_MIN, PAN_LIMIT_MAX)) * cell.width()
+    val centerY = cell.top + (photo.panY.coerceIn(PAN_LIMIT_MIN, PAN_LIMIT_MAX)) * cell.height()
+    val dst = RectF(centerX - dstW / 2f, centerY - dstH / 2f, centerX + dstW / 2f, centerY + dstH / 2f)
+    return Rect(0, 0, photo.bitmap.width, photo.bitmap.height) to dst      // 采样整张图，不按格子比例裁
 }
 
 /**
- * 绘制拼图：底板铺色 → 三格照片按各自缩放平移裁切铺满 → 选中格虚线框 → 底部水印
+ * 绘制拼图：底板铺色 → 各格画面按自身比例自由缩放平移（超出格子部分裁掉，拖出格子露出底板） → 选中格虚线框 → 底部水印
  * 预览（Compose 原生画布）与导出（位图画布）共用，画布尺寸由调用方显式传入
  * @param W 画布宽度像素（预览传 DrawScope 宽度，导出传位图宽度）
  * @param H 画布高度像素
@@ -268,14 +274,17 @@ fun drawCollage(
 
     photos.forEach { photo ->
         // 格子矩形按量出的色带比例计算：文字少照片就大，文字多照片自动让位
-        val rect = collageSlotRect(layout, photo.slot, watermark.band).toPixelRect(w, h)  // 该槽位的像素矩形
-        val src = cropSource(photo, rect.width(), rect.height()) ?: return@forEach  // 缩放平移后的采样窗
-        canvas.drawBitmap(photo.bitmap, src, rect, paint)         // 铺满格子
+        val cell = collageSlotRect(layout, photo.slot, watermark.band).toPixelRect(w, h)  // 该槽位的像素矩形
+        val placement = collagePlacement(photo, cell) ?: return@forEach  // 整图采样区 + 缩放平移后的绘制矩形
+        canvas.save()                                        // 画面允许拖出格子，绘制前必须先框住这一格
+        canvas.clipRect(cell)                                // 溢出部分剪掉，绝不压到隔壁格子或水印带
+        canvas.drawBitmap(photo.bitmap, placement.first, placement.second, paint)  // 按原图比例摆放
+        canvas.restore()
         if (photo.slot == selectedSlot) {                         // 仅界面需要选中提示
             frame.color = selectionColor
             canvas.drawRect(
-                rect.left + inset, rect.top + inset,
-                rect.right - inset, rect.bottom - inset, frame
+                cell.left + inset, cell.top + inset,
+                cell.right - inset, cell.bottom - inset, frame
             )
         }
     }

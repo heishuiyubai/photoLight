@@ -416,8 +416,8 @@ private fun CollageContent(
                         .clip(RectangleShape)
                         .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RectangleShape)
                         .pointerInput(filled, layout, wm.band) {
-                            // 一段式手势：按下即选中命中的格子，双指捏合缩放该格画面，拖动平移裁切窗口
-                            // 格子位置固定不动，手势只改裁切窗口，所以不存在"框与照片错位"这类问题
+                            // 一段式手势：按下即选中命中的格子，双指捏合缩放该格画面，拖动自由平移画面
+                            // 格子位置固定不动，画面超出格子被剪掉、拖出格子露底板，所以不存在"框与照片错位"这类问题
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)   // 首个按下点
                                 val viewW = size.width.toFloat()                      // 画布像素宽（与绘制同源）

@@ -703,7 +703,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /**
-     * 双指捏合缩放某格的裁切窗口
+     * 双指捏合缩放某格的画面（以画面中心为锚点，缩到 1 倍以下会露出底板）
      * @param factor 相对上一帧的倍数
      */
     fun zoomCollage(slot: Int, factor: Float) {
@@ -712,7 +712,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /**
-     * 拖动平移某格的裁切窗口
+     * 拖动平移某格的画面：与手指位移 1:1 跟手，不锁在格子范围内，拖出去就露出底板
      * @param dxFrac 手指水平位移占画幅宽的比例
      * @param dyFrac 手指垂直位移占画幅高的比例
      * @param band 绘制该帧用的水印带比例，保证平移换算与画面完全同源
@@ -723,7 +723,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         updateCollagePhoto(slot) { it.pannedBy(dxFrac, dyFrac, layout, band) }
     }
 
-    /** 还原某格的裁切：缩放与平移回到居中铺满 */
+    /** 还原某格的画面：缩放与位置回到居中铺满格子 */
     fun resetCollageCrop(slot: Int) {
         updateCollagePhoto(slot) { it.resetCrop() }
     }

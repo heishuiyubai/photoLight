@@ -13,7 +13,7 @@
     <string name="collage_empty_hint_grid">先添加 4 张图片：四宫格每格一张</string>
     <string name="collage_add_photos">添加图片</string>
     <string name="collage_max_photos">最多拼 %1$s 张图片</string>
-    <string name="collage_hint">点按格子选中，双指捏合缩放该格画面、拖动调整裁切位置；水印沿用相框页当前风格与文案设置</string>
+    <string name="collage_hint">点按格子选中，双指捏合缩放该格画面、拖动可自由移动（拖出格子或缩到比格子小会露出底板）；水印沿用相框页当前风格与文案设置</string>
     <string name="collage_importing">正在读取图片…</string>
     <string name="label_collage_layout">版式</string>
     <string name="label_collage_ratio">画幅</string>
@@ -28,7 +28,7 @@
     <string name="collage_slot_br">右下</string>
     <string name="collage_replace">换一张</string>
     <string name="collage_make_slot">设为%1$s</string>
-    <string name="collage_reset_crop">还原裁切</string>
+    <string name="collage_reset_crop">还原画面</string>
     <string name="action_collage_remove">删除</string>
     <!-- 操作与提示 -->
     <string name="action_save">保存</string>
