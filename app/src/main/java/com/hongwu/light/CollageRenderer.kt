@@ -37,8 +37,11 @@ private const val BAND_BREATH_RATIO = 0.016f
 /** 色带占画幅高的下限：文字为空时也留一点底部收口 */
 private const val BAND_MIN = 0.06f
 
-/** 色带占画幅高的上限：文案极长时也不至于把照片压得太扁 */
-private const val BAND_MAX = 0.34f
+/**
+ * 色带占画幅高的上限：文案极长或字号放到最大（160%）时也容得下水印行，
+ * 否则文字会顶出水印带压到格子上；取此上限后格子仍占一多半画幅，不至于太扁
+ */
+private const val BAND_MAX = 0.42f
 
 /** 主图栏占格子区宽度的比例，剩下的给右侧两张辅图 */
 private const val SLOT_MAIN_SHARE = 0.64f
@@ -131,13 +134,15 @@ data class CollagePhoto(
 /**
  * 拼图绘制水印所需的全套参数：文本行、文案行、是否统一风格、已导入字体
  * @param band 底部水印带占画幅高的比例，由实际文字量出来，格子区高度随它伸缩
+ * @param style 用户可调的水印样式（字号倍数与墨色）；墨色为 null 时用底板配套墨色
  */
 data class CollageWatermark(
     val lines: List<String>,
     val caption: CaptionLine?,
     val unify: Boolean,
     val typeface: Typeface?,
-    val band: Float = 0f
+    val band: Float = 0f,
+    val style: WatermarkStyle = WatermarkStyle()
 )
 
 /** 按画幅比例换算画布尺寸：长边固定，短边按比例取整 */
@@ -157,7 +162,7 @@ fun collageCanvasSize(ratio: CollageRatio, longSide: Int): Pair<Int, Int> =
 fun collageWatermarkBand(ratio: CollageRatio, watermark: CollageWatermark): Float {
     val (W, H) = collageCanvasSize(ratio, COLLAGE_EXPORT_LONG_SIDE)   // 以导出尺寸为量取基准
     val shortSide = min(W.toFloat(), H.toFloat())                     // 水印字号按短边换算
-    val used = measureStackedWatermarkHeight(H, watermark.lines, watermark.caption, watermark.unify, watermark.typeface, shortSide)
+    val used = measureStackedWatermarkHeight(H, watermark.lines, watermark.caption, watermark.unify, watermark.typeface, shortSide, watermark.style)
     if (used <= 0f) return BAND_MIN                                   // 没有文字时只留最小底部收口
     val band = (used + shortSide * BAND_BREATH_RATIO) / H             // 文字高度加呼吸间距，换算成占画幅高
     return band.coerceIn(BAND_MIN, BAND_MAX)
@@ -293,7 +298,7 @@ fun drawCollage(
     if (watermark.lines.isNotEmpty()) {
         drawStackedWatermark(
             canvas, W, H, watermark.lines, watermark.caption,
-            watermark.unify, watermark.typeface, inkColor = plate.ink, shadowColor = plate.shadow
+            watermark.unify, watermark.typeface, inkColor = plate.ink, shadowColor = plate.shadow, watermark = watermark.style
         )
     }
 }

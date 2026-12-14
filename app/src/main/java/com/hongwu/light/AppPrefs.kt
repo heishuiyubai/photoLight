@@ -70,6 +70,12 @@ object AppPrefs {
     /** 是否按原图分辨率导出的键，默认关闭（导出预览同款 2048 上限图） */
     private const val KEY_EXPORT_FULL_RES = "export_full_res"
 
+    /** 水印字号全局倍数的键，默认 1（各风格沿用自带字号比例） */
+    private const val KEY_WATERMARK_SCALE = "watermark_size_scale"
+
+    /** 水印墨色预设名的键，未写入或名字无效时跟随风格/底板默认墨色 */
+    private const val KEY_WATERMARK_INK = "watermark_ink"
+
     // -------- 保存位置 --------
 
     /** 自定义保存目录的键，未写入时表示保存到系统相册 */
@@ -86,6 +92,30 @@ object AppPrefs {
         prefs(context).edit()
             .putBoolean(KEY_SHOW_SHOT_TIME, enabled)  // 布尔开关
             .apply()  // 异步落盘
+    }
+
+    /** 读取水印字号全局倍数，默认 1 表示跟随各风格原有字号 */
+    fun loadWatermarkScale(context: Context): Float =
+        prefs(context).getFloat(KEY_WATERMARK_SCALE, 1f)
+
+    /** 写入水印字号全局倍数 */
+    fun saveWatermarkScale(context: Context, scale: Float) {
+        prefs(context).edit()
+            .putFloat(KEY_WATERMARK_SCALE, scale)  // 倍数按 float 存
+            .apply()
+    }
+
+    /** 读取水印墨色预设，缺失或名字失效时回落到"默认" */
+    fun loadWatermarkInk(context: Context): WatermarkInk {
+        val name = prefs(context).getString(KEY_WATERMARK_INK, null)  // 存的是枚举名
+        return WatermarkInk.entries.firstOrNull { it.name == name } ?: WatermarkInk.DEFAULT
+    }
+
+    /** 写入水印墨色预设 */
+    fun saveWatermarkInk(context: Context, ink: WatermarkInk) {
+        prefs(context).edit()
+            .putString(KEY_WATERMARK_INK, ink.name)  // 按枚举名存，增删预设不会串位
+            .apply()
     }
 
     /** 读取日期文案开关，默认关闭 */

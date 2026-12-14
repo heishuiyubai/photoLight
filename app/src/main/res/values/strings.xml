@@ -15,6 +15,9 @@
     <string name="collage_max_photos">最多拼 %1$s 张图片</string>
     <string name="collage_hint">点按格子选中，双指捏合缩放该格画面、拖动可自由移动（拖出格子或缩到比格子小会露出底板）；水印沿用相框页当前风格与文案设置</string>
     <string name="collage_importing">正在读取图片…</string>
+    <string name="title_collage_config">拼图配置</string>
+    <string name="collage_open_config">画幅 %1$s · 底板 %2$s</string>
+    <string name="collage_config_watermark_note">水印字号与颜色在右上角「设置」里调整，对相框和拼图同时生效</string>
     <string name="label_collage_layout">版式</string>
     <string name="label_collage_ratio">画幅</string>
     <string name="label_collage_plate">底板</string>
@@ -49,6 +52,9 @@
     <string name="label_bg_alpha">背景透明度</string>
     <string name="label_image_size">图片大小</string>
     <string name="watermark_input_label">自定义水印（留空则显示 EXIF 信息）</string>
+    <string name="label_watermark_size">水印字号</string>
+    <string name="label_watermark_color">水印颜色</string>
+    <string name="settings_watermark_style_hint">字号与颜色对相框水印和拼图水印同时生效；颜色选「默认」时，各风格与拼图底板沿用各自的墨色</string>
     <string name="label_export_format">导出格式</string>
     <string name="label_export_full_res">原图</string>
     <string name="label_frame_style">相框风格</string>

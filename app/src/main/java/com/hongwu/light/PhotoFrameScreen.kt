@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -48,6 +49,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -57,12 +59,14 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -236,8 +240,8 @@ fun PhotoFrameApp(incomingUri: Uri? = null, viewModel: PhotoFrameViewModel = vie
                             Text(stringResource(R.string.action_collage), fontSize = 14.sp)
                         }
                     }
-                    // 设置入口：仅在相框页显示
-                    if (onFrameScreen) {
+                    // 设置入口：相框页与拼图页都显示（拼图的水印字号/颜色就取自这里）
+                    if (onFrameScreen || onCollageScreen) {
                         IconButton(onClick = viewModel::openSettings) {
                             Icon(
                                 imageVector = Icons.Filled.Settings,
@@ -306,6 +310,69 @@ fun PhotoFrameApp(incomingUri: Uri? = null, viewModel: PhotoFrameViewModel = vie
     }
 }
 
+/**
+ * 水印样式控件（只放在设置页，拼图页不再单独放入口）：字号倍数滑块 + 墨色色板
+ * 这一份是全局状态，设置里调一次，相框成图与拼图预览/导出都跟着变
+ */
+@Composable
+private fun WatermarkStyleControls(
+    uiState: FrameUiState,
+    viewModel: PhotoFrameViewModel,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier) {
+        // 字号倍数：拖动中只刷新拼图预览，松手才重渲染相框，避免逐帧全图合成
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(stringResource(R.string.label_watermark_size), fontSize = 14.sp)
+            Slider(
+                value = uiState.watermarkScale,
+                onValueChange = viewModel::onWatermarkScaleChanged,
+                onValueChangeFinished = viewModel::onWatermarkScaleChangeFinished,
+                valueRange = WATERMARK_SCALE_MIN..WATERMARK_SCALE_MAX,  // 60%-160%
+                modifier = Modifier.weight(1f)
+            )
+            Text("${(uiState.watermarkScale * 100).toInt()}%", fontSize = 12.sp)
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
+
+        // 墨色色板：圆点示色 + 文字标注，"默认"档表示跟随各风格或拼图底板的原有墨色
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+        ) {
+            Text(stringResource(R.string.label_watermark_color), fontSize = 14.sp)
+            Spacer(modifier = Modifier.width(8.dp))
+            WatermarkInk.entries.forEach { ink ->
+                FilterChip(
+                    selected = ink == uiState.watermarkInk,  // 是否为当前墨色
+                    onClick = { viewModel.onWatermarkInkChanged(ink) },
+                    label = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    // 默认档没有固定色，只留描边不填色
+                                    .background(ink.color?.let { Color(it) } ?: Color.Transparent)
+                                    .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(ink.label, fontSize = 13.sp)
+                        }
+                    },
+                    modifier = Modifier.padding(end = 6.dp)
+                )
+            }
+        }
+    }
+}
+
 /** 槽位显示名随版式变化：三格叫主图/辅图，四宫格按方位称呼 */
 private fun collageSlotLabelRes(layout: CollageLayout, slot: Int): Int = when (layout) {
     CollageLayout.THREE -> when (slot) {
@@ -341,8 +408,10 @@ private fun CollageContent(
     val selectionColor = MaterialTheme.colorScheme.primary.toArgb()  // 选中框颜色
     // 水印快照在组合期取：风格、自定义水印、天数文案、拍摄时间、统一风格、字体任何一项变化都会重算并触发重绘
     val wm = viewModel.collageWatermark()
+    // 配置抽屉的开关：纯界面状态，不进业务状态也不持久化
+    var showConfig by rememberSaveable { mutableStateOf(false) }
 
-    Column(modifier = modifier) {  // 画布完整可见，控件单独滚动，避免画布被顶出屏幕
+    Column(modifier = modifier) {  // 预览尽量占满整屏，低频配置收进底部抽屉
         if (uiState.isLoading) {
             // 解码期间给出提示（不影响继续调整已有槽位）
             Row(
@@ -376,6 +445,17 @@ private fun CollageContent(
                     modifier = Modifier.padding(end = 6.dp)
                 )
             }
+            // 配置入口：按钮文案即当前画幅与底板，点开抽屉改配置、自定义水印和看手势说明
+            OutlinedButton(
+                onClick = { showConfig = true },
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.padding(end = 6.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.collage_open_config, ratio.label, uiState.collagePlate.label),
+                    fontSize = 13.sp
+                )
+            }
         }
 
         if (photos.isEmpty()) {
@@ -399,12 +479,12 @@ private fun CollageContent(
                 }
             }
         } else {
-            // 编辑画布：在剩余可视区内等比适配，保证整张拼图（含底部水印带）完整可见
+            // 编辑画布：占满除底部快捷条以外的全部空间，配置已挪进抽屉，这里只留尽量大的预览
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(16.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center
             ) {
                 val ratioF = ratio.wRatio / ratio.hRatio           // 画幅宽高比
@@ -474,64 +554,9 @@ private fun CollageContent(
                 }
             }
 
-            // 控件区：画幅、底板、槽位与图片操作，空间不够时单独滚动
+            // 底部快捷条：只留格子选择与图片操作，画幅/底板/自定义水印都进了配置抽屉
             // 底部留出保存按钮的高度（56 + 两侧 16 边距），否则最右侧的删除按钮会被它压住
-            Column(modifier = Modifier.padding(bottom = 88.dp).verticalScroll(rememberScrollState())) {
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                // 画幅比例选择
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp)
-                ) {
-                    Text(stringResource(R.string.label_collage_ratio), fontSize = 14.sp)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    CollageRatio.entries.forEach { item ->
-                        FilterChip(
-                            selected = item == ratio,
-                            onClick = { viewModel.onCollageRatioChanged(item) },
-                            label = { Text(item.label, fontSize = 13.sp) },
-                            modifier = Modifier.padding(end = 6.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                // 底板颜色选择（同时切换水印墨色）
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp)
-                ) {
-                    Text(stringResource(R.string.label_collage_plate), fontSize = 14.sp)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    CollagePlate.entries.forEach { item ->
-                        FilterChip(
-                            selected = item == uiState.collagePlate,
-                            onClick = { viewModel.onCollagePlateChanged(item) },
-                            label = { Text(item.label, fontSize = 13.sp) },
-                            modifier = Modifier.padding(end = 6.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(4.dp))
-
-                // 自定义水印输入：与相框页共用同一条设置，留空则按主图 EXIF 生成水印行
-                OutlinedTextField(
-                    value = uiState.customWatermark,
-                    onValueChange = viewModel::onWatermarkChanged,
-                    label = { Text(stringResource(R.string.watermark_input_label)) },
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                )
+            Column(modifier = Modifier.padding(bottom = 88.dp)) {
 
                 Spacer(modifier = Modifier.height(4.dp))
 
@@ -597,14 +622,110 @@ private fun CollageContent(
                         Text(stringResource(R.string.action_collage_remove), fontSize = 14.sp)
                     }
                 }
-
-                Text(
-                    text = stringResource(R.string.collage_hint),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 16.dp)
-                )
             }
+        }
+
+        // 配置抽屉挂在 Column 末尾：空态下也能打开改画幅，关掉就回到大图
+        if (showConfig) {
+            CollageConfigSheet(
+                uiState = uiState,
+                viewModel = viewModel,
+                onDismiss = { showConfig = false }
+            )
+        }
+    }
+}
+
+/**
+ * 拼图配置抽屉：画幅比例、底板颜色、自定义水印与手势说明
+ * 这些是低频项，收进抽屉后主视图只剩预览大图与格子操作，图才能放到最大
+ */
+@OptIn(ExperimentalMaterial3Api::class)  // ModalBottomSheet 在当前 material3 版本仍标为实验性
+@Composable
+private fun CollageConfigSheet(
+    uiState: FrameUiState,
+    viewModel: PhotoFrameViewModel,
+    onDismiss: () -> Unit
+) {
+    // 默认停在半展开，往上拖还能占满整屏；改配置时预览仍露在上半屏
+    val sheetState = rememberModalBottomSheetState()
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()  // 抽屉里也能输自定义水印，键盘弹出时把内容顶起来
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp)
+        ) {
+            // 抽屉标题
+            Text(
+                text = stringResource(R.string.title_collage_config),
+                style = MaterialTheme.typography.titleMedium
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // 画幅比例选择
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                Text(stringResource(R.string.label_collage_ratio), fontSize = 14.sp)
+                Spacer(modifier = Modifier.width(8.dp))
+                CollageRatio.entries.forEach { item ->
+                    FilterChip(
+                        selected = item == uiState.collageRatio,
+                        onClick = { viewModel.onCollageRatioChanged(item) },
+                        label = { Text(item.label, fontSize = 13.sp) },
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 底板颜色选择（同时决定水印的默认墨色）
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                Text(stringResource(R.string.label_collage_plate), fontSize = 14.sp)
+                Spacer(modifier = Modifier.width(8.dp))
+                CollagePlate.entries.forEach { item ->
+                    FilterChip(
+                        selected = item == uiState.collagePlate,
+                        onClick = { viewModel.onCollagePlateChanged(item) },
+                        label = { Text(item.label, fontSize = 13.sp) },
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 自定义水印输入：与相框页共用同一条设置，留空则按主图 EXIF 生成水印行
+            OutlinedTextField(
+                value = uiState.customWatermark,
+                onValueChange = viewModel::onWatermarkChanged,
+                label = { Text(stringResource(R.string.watermark_input_label)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 手势说明 + 水印字号颜色的去处（拼图页不再单独放，避免和设置页两处不一致）
+            Text(
+                text = stringResource(R.string.collage_hint),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.collage_config_watermark_note),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -940,6 +1061,18 @@ private fun WatermarkSettingsSection(uiState: FrameUiState, viewModel: PhotoFram
             onCheckedChange = viewModel::onShowShotTimeChanged
         )
     }
+
+    Spacer(modifier = Modifier.height(16.dp))
+
+    // 水印字号与墨色：全局唯一入口，拼图页直接沿用这里的设置
+    WatermarkStyleControls(uiState = uiState, viewModel = viewModel)
+    Spacer(modifier = Modifier.height(4.dp))
+    // 说明：避免用户在拼图页找不到颜色入口
+    Text(
+        text = stringResource(R.string.settings_watermark_style_hint),
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 
     Spacer(modifier = Modifier.height(16.dp))
     HorizontalDivider()  // 水印分区内部细分隔线

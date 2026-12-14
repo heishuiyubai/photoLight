@@ -245,6 +245,58 @@ data class CaptionLine(
 /** 品牌行的固定字体格式：衬线粗斜体，导入自定义字体时只替换字体家族 */
 private val BRAND_STYLE = CaptionStyle(italic = true, bold = true)
 
+/**
+ * 用户可调的水印样式：字号倍数与墨色，相框与拼图共用同一份
+ * 只改字号大小与颜色，不动任何排版比例（行位置、行距、字距仍按风格原样算）
+ * @param sizeScale 全部水印行字号共用的倍数，1 为风格默认
+ * @param ink 自定义墨色（含透明度），null 表示跟随该风格/底板自己的默认墨色
+ */
+data class WatermarkStyle(
+    val sizeScale: Float = 1f,
+    val ink: Int? = null
+) {
+    /** 该样式下的某行字号：风格基准字号 × 全局倍数 ×（文案行自带倍数） */
+    fun sizeOf(base: Float, rowScale: Float = 1f): Float = base * sizeScale * rowScale  // 三档倍数连乘
+
+    /** 该样式下的实际墨色：未自定义时沿用调用方给的风格默认色 */
+    fun inkOr(fallback: Int): Int = ink ?: fallback  // 一行判断即可，避免各绘制路径重复写
+}
+
+/** 水印字号倍数的下限：再小基本看不清 */
+const val WATERMARK_SCALE_MIN = 0.6f
+
+/** 水印字号倍数的上限：再大通栏文字会顶破展框与暗色风格的文字带 */
+const val WATERMARK_SCALE_MAX = 1.6f
+
+/**
+ * 水印墨色预设：色值为 null 表示"跟随底板/风格"
+ * 深浅底板各有默认墨色，自定义后所有水印行统一成所选颜色
+ */
+enum class WatermarkInk(val label: String, val color: Int?) {
+    DEFAULT("默认", null),
+    WHITE("白", Color.WHITE),
+    BLACK("黑", Color.rgb(24, 24, 24)),
+    GRAY("深灰", Color.rgb(96, 100, 108)),
+    CREAM("米", Color.rgb(238, 228, 208)),
+    BLUE("蓝灰", Color.rgb(96, 128, 168)),
+    WINE("酒红", Color.rgb(150, 70, 74))
+}
+
+/** 感知亮度（0-1）：用于判断自定义墨色偏深还是偏浅，从而决定要不要加投影 */
+private fun inkLuminance(color: Int): Float {
+    val r = Color.red(color) / 255f   // 红通道归一化
+    val g = Color.green(color) / 255f // 绿通道归一化
+    val b = Color.blue(color) / 255f  // 蓝通道归一化
+    return 0.299f * r + 0.587f * g + 0.114f * b  // ITU-R BT.601 亮度权重
+}
+
+/** 自定义墨色下的投影色：浅墨配柔和黑影保证可读，深墨本就压得住底，不再加投影 */
+private fun shadowForInk(style: WatermarkStyle, fallback: Int): Int = when {
+    style.ink == null -> fallback                                                              // 未自定义即维持该风格的原有投影
+    inkLuminance(style.ink) > 0.55f -> Color.argb(OVERLAY_SHADOW_ALPHA, 0, 0, 0)               // 浅色文字加柔和黑影
+    else -> Color.TRANSPARENT                                                                  // 深色文字无需投影
+}
+
 /** 按字体格式构造 Typeface：无格式时沿用基础字体，避免创建冗余对象 */
 private fun styledTypeface(base: Typeface, style: CaptionStyle): Typeface {
     // 组合粗体与斜体标志位
@@ -272,6 +324,7 @@ private fun unifiedTypeface(caption: CaptionLine?, customTypeface: Typeface?): T
  * @param caption 需要特殊字体格式的文案行，null 表示全部使用风格默认格式
  * @param unifyWatermark 是否统一各水印行的字体格式、字间距与透明度（字号保持各行原有比例）
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
+ * @param watermark 用户可调的水印样式（字号倍数与墨色），默认值即风格原样
  * @return 合成后的相框图片 Bitmap
  */
 fun createFrame(
@@ -283,16 +336,17 @@ fun createFrame(
     rotation: Int = 0,
     caption: CaptionLine? = null,
     unifyWatermark: Boolean = false,
-    customTypeface: Typeface? = null
+    customTypeface: Typeface? = null,
+    watermark: WatermarkStyle = WatermarkStyle()
 ): Bitmap = when (style) {
     // 渐变风格：画布尺寸等于原图尺寸
-    FrameStyle.GRADIENT -> createGradientFrame(source, watermarkLines, bgAlpha, mainScale, rotation, caption, unifyWatermark, customTypeface)
+    FrameStyle.GRADIENT -> createGradientFrame(source, watermarkLines, bgAlpha, mainScale, rotation, caption, unifyWatermark, customTypeface, watermark)
     // 展框风格：画布尺寸等于照片加边框，需向外扩展
-    FrameStyle.WHITE_MOUNT -> createWhiteMountFrame(source, watermarkLines, mainScale, rotation, caption, unifyWatermark, customTypeface)
+    FrameStyle.WHITE_MOUNT -> createWhiteMountFrame(source, watermarkLines, mainScale, rotation, caption, unifyWatermark, customTypeface, watermark)
     // 暗色底板风格：画布尺寸等于原图尺寸，背景改为照片主色派生的深色
-    FrameStyle.DARK_PLATE -> createDarkPlateFrame(source, watermarkLines, mainScale, rotation, caption, unifyWatermark, customTypeface)
+    FrameStyle.DARK_PLATE -> createDarkPlateFrame(source, watermarkLines, mainScale, rotation, caption, unifyWatermark, customTypeface, watermark)
     // 无框风格：画布尺寸等于原图尺寸，不加背景与留白，文字直接压在照片上
-    FrameStyle.OVERLAY -> createOverlayFrame(source, watermarkLines, rotation, caption, unifyWatermark, customTypeface)
+    FrameStyle.OVERLAY -> createOverlayFrame(source, watermarkLines, rotation, caption, unifyWatermark, customTypeface, watermark)
 }
 
 /**
@@ -307,7 +361,7 @@ fun createFrame(
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
  * @return 合成后的相框图片 Bitmap
  */
-fun createGradientFrame(source: Bitmap, watermarkLines: List<String>, bgAlpha: Int = DEFAULT_BG_ALPHA, mainScale: Float = DEFAULT_MAIN_SCALE, rotation: Int = 0, caption: CaptionLine? = null, unifyWatermark: Boolean = false, customTypeface: Typeface? = null): Bitmap {
+fun createGradientFrame(source: Bitmap, watermarkLines: List<String>, bgAlpha: Int = DEFAULT_BG_ALPHA, mainScale: Float = DEFAULT_MAIN_SCALE, rotation: Int = 0, caption: CaptionLine? = null, unifyWatermark: Boolean = false, customTypeface: Typeface? = null, watermark: WatermarkStyle = WatermarkStyle()): Bitmap {
     // 若需要旋转，先得到旋转后的位图（90/270 会交换宽高）
     val rotated = if (rotation % 360 == 0) source else rotateBitmap(source, rotation)
 
@@ -330,7 +384,7 @@ fun createGradientFrame(source: Bitmap, watermarkLines: List<String>, bgAlpha: I
 
     // ---------- 第3层：绘制水印文字 ----------
     // 在底部区域显示 EXIF 拍摄参数
-    drawWatermarkText(canvas, W, H, watermarkLines, mainScale, caption, unifyWatermark, customTypeface)
+    drawWatermarkText(canvas, W, H, watermarkLines, mainScale, caption, unifyWatermark, customTypeface, watermark)
 
     // 回收临时旋转图（若不是原图）
     if (rotated !== source) rotated.recycle()
@@ -363,7 +417,7 @@ internal fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
  * @param unifyWatermark 是否统一各水印行的字体格式与字间距
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
  */
-private fun createWhiteMountFrame(source: Bitmap, watermarkLines: List<String>, mainScale: Float, rotation: Int, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?): Bitmap {
+private fun createWhiteMountFrame(source: Bitmap, watermarkLines: List<String>, mainScale: Float, rotation: Int, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, watermark: WatermarkStyle = WatermarkStyle()): Bitmap {
     // 若需要旋转，先得到旋转后的位图（90/270 会交换宽高）
     val rotated = if (rotation % 360 == 0) source else rotateBitmap(source, rotation)
 
@@ -409,7 +463,7 @@ private fun createWhiteMountFrame(source: Bitmap, watermarkLines: List<String>, 
     canvas.drawBitmap(rotated, sidePad, topPad, paint)
 
     // 在底部文字带内绘制三行黑色文字
-    drawMountWatermark(canvas, W, topPad + photoH, bandH, watermarkLines, caption, unifyWatermark, customTypeface)
+    drawMountWatermark(canvas, W, topPad + photoH, bandH, watermarkLines, caption, unifyWatermark, customTypeface, watermark)
 
     // 回收临时旋转图（若不是原图）
     if (rotated !== source) rotated.recycle()
@@ -423,18 +477,19 @@ private fun createWhiteMountFrame(source: Bitmap, watermarkLines: List<String>, 
  * @param bandH 文字带高度
  * @param unifyWatermark 是否统一各行的字体格式与字间距
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
+ * @param watermark 用户可调的水印样式（字号倍数与墨色）
  */
-private fun drawMountWatermark(canvas: Canvas, W: Int, bandTop: Float, bandH: Float, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?) {
+private fun drawMountWatermark(canvas: Canvas, W: Int, bandTop: Float, bandH: Float, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, watermark: WatermarkStyle = WatermarkStyle()) {
     // 无文字或文字带过窄时不绘制
     if (lines.isEmpty() || bandH <= 0f) return
 
     // 统一风格时的共用字体（存在文案则套用其斜体/加粗）
     val unified = unifiedTypeface(caption, customTypeface)
 
-    // 创建文字画笔，展框文字统一为纯黑、居中对齐
+    // 创建文字画笔，展框文字默认纯黑、居中对齐；用户自定义墨色时整体换成所选颜色
     val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER  // 文字居中对齐
-        color = Color.BLACK  // 黑色文字
+        color = watermark.inkOr(Color.BLACK)  // 墨色（默认黑）
     }
 
     // 画布水平中心 X 坐标
@@ -491,8 +546,8 @@ private fun drawMountWatermark(canvas: Canvas, W: Int, bandTop: Float, bandH: Fl
             else -> MOUNT_TEXT2_SPACING  // 标语行字距
         }
 
-        // 字号按文字带高度等比计算，文案行再乘以用户设置的字号倍数
-        paint.textSize = bandH * sizeRatio * (captionStyle?.sizeScale ?: 1f)
+        // 字号按文字带高度等比计算，再叠加全局字号倍数与文案行自己的倍数
+        paint.textSize = watermark.sizeOf(bandH * sizeRatio, captionStyle?.sizeScale ?: 1f)
 
         // 用字体度量把行的视觉中心对齐到目标位置，保证不同字号下仍居中
         val fm = paint.fontMetrics  // 字体度量
@@ -512,7 +567,7 @@ private fun drawMountWatermark(canvas: Canvas, W: Int, bandTop: Float, bandH: Fl
  * @param unifyWatermark 是否统一各行的字体格式、字间距与透明度
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
  */
-private fun createOverlayFrame(source: Bitmap, watermarkLines: List<String>, rotation: Int, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?): Bitmap {
+private fun createOverlayFrame(source: Bitmap, watermarkLines: List<String>, rotation: Int, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, watermark: WatermarkStyle = WatermarkStyle()): Bitmap {
     // 若需要旋转，先得到旋转后的位图（90/270 会交换宽高）
     val rotated = if (rotation % 360 == 0) source else rotateBitmap(source, rotation)
 
@@ -526,7 +581,7 @@ private fun createOverlayFrame(source: Bitmap, watermarkLines: List<String>, rot
     canvas.drawBitmap(rotated, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
 
     // 照片之上直接绘制底部居中的白色文字
-    drawStackedWatermark(canvas, W, H, watermarkLines, caption, unifyWatermark, customTypeface)
+    drawStackedWatermark(canvas, W, H, watermarkLines, caption, unifyWatermark, customTypeface, watermark = watermark)
 
     // 回收临时旋转图（若不是原图）
     if (rotated !== source) rotated.recycle()
@@ -540,14 +595,17 @@ private fun createOverlayFrame(source: Bitmap, watermarkLines: List<String>, rot
  * @param shortSide 尺寸基准（画布短边像素）
  * @param inkColor 文字颜色
  * @param shadowColor 投影颜色，透明度为 0 时不加投影
+ * @param watermark 用户可调的水印样式（字号倍数与墨色），墨色自定义时投影按所选色亮度自动取舍
  */
-private fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float, inkColor: Int, shadowColor: Int): List<Paint> {
+private fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float, inkColor: Int, shadowColor: Int, watermark: WatermarkStyle = WatermarkStyle()): List<Paint> {
     // 柔和基础字体：细体无衬线，导入字体存在时以导入字体为准
     val base = overlayBaseTypeface(customTypeface)
     // 统一风格时的共用字体（存在文案则套用其斜体/加粗）
     val unified = styledTypeface(base, caption?.style ?: CaptionStyle())
     val shadowBlur = shortSide * OVERLAY_SHADOW_BLUR_RATIO  // 文字投影模糊半径
     val shadowOffset = shortSide * OVERLAY_SHADOW_OFFSET_RATIO  // 文字投影下移量
+    val ink = watermark.inkOr(inkColor)          // 实际墨色：自定义优先，否则用调用方给的底色配套墨色
+    val shadow = shadowForInk(watermark, shadowColor)  // 实际投影色
 
     // 末行是否拍摄时间行：日期文案位于倒数第二行时，末行为额外的时间行
     val lastIndex = lines.lastIndex  // 末行下标
@@ -561,7 +619,7 @@ private fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, u
         val captionStyle = caption?.takeIf { it.text == line }?.style
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER  // 底部居中排版
-            color = inkColor  // 墨色（深底白字、浅底深字）
+            color = ink  // 墨色（自定义优先，否则深底白字、浅底深字）
             // 字号比例：单行铺满时最大，其次日期文案与标题，时间与参数最小
             val sizeRatio = when {
                 lines.size == 1 -> OVERLAY_TEXT_SINGLE_RATIO  // 单行版式
@@ -570,8 +628,8 @@ private fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, u
                 isBrand -> OVERLAY_TEXT1_SIZE_RATIO  // 标题行
                 else -> OVERLAY_TEXT3_SIZE_RATIO  // 参数行
             }
-            // 文案行再乘以用户设置的字号倍数
-            textSize = shortSide * sizeRatio * (captionStyle?.sizeScale ?: 1f)
+            // 字号 = 短边基准字号 × 全局字号倍数 ×（文案行自带倍数）
+            textSize = watermark.sizeOf(shortSide * sizeRatio, captionStyle?.sizeScale ?: 1f)
             typeface = when {
                 unifyWatermark -> unified  // 统一风格：所有行共用字体
                 captionStyle != null -> styledTypeface(base, captionStyle)  // 文案行自定义格式
@@ -589,8 +647,8 @@ private fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, u
                 else -> OVERLAY_ALPHA_SECONDARY  // 时间与参数行略淡
             }
             // 柔和投影：照片亮暗不可控时靠晕染保证可读；投影完全透明则跳过（浅色底板无需投影）
-            if (Color.alpha(shadowColor) > 0) {
-                setShadowLayer(shadowBlur, 0f, shadowOffset, shadowColor)
+            if (Color.alpha(shadow) > 0) {
+                setShadowLayer(shadowBlur, 0f, shadowOffset, shadow)
             }
         }
     }
@@ -602,13 +660,14 @@ private fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, u
  * 拼图据此只留刚好够的色带，避免照片与文字之间出现大片空白
  * @param H 画布高度像素
  * @param shortSide 尺寸基准（画布短边像素）
+ * @param watermark 用户可调的水印样式：字号倍数会影响量出的高度，必须与绘制端同源
  * @return 水印占用的像素高度；无文字时返回 0
  */
-internal fun measureStackedWatermarkHeight(H: Int, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float): Float {
+internal fun measureStackedWatermarkHeight(H: Int, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float, watermark: WatermarkStyle = WatermarkStyle()): Float {
     if (lines.isEmpty()) return 0f  // 没有文字就不占位
     val bottomPad = shortSide * OVERLAY_BOTTOM_PAD_RATIO  // 文字区距底边的留白
     val lineGap = shortSide * OVERLAY_LINE_GAP_RATIO  // 行间距
-    val paints = stackedWatermarkPaints(lines, caption, unifyWatermark, customTypeface, shortSide, Color.WHITE, Color.TRANSPARENT)
+    val paints = stackedWatermarkPaints(lines, caption, unifyWatermark, customTypeface, shortSide, Color.WHITE, Color.TRANSPARENT, watermark)
     var nextBottom = H - bottomPad  // 上一行（更靠下）的顶边位置
     for (i in paints.indices.reversed()) {
         if (lines[i].isEmpty()) continue  // 空行与绘制端同样跳过，不计入高度
@@ -627,8 +686,9 @@ internal fun measureStackedWatermarkHeight(H: Int, lines: List<String>, caption:
  * @param shadowColor 投影颜色，透明度为 0 时不绘制投影
  * @param unifyWatermark 是否统一各行的字体格式、字间距与透明度
  * @param customTypeface 用户导入的字体，null 表示使用系统细体
+ * @param watermark 用户可调的水印样式（字号倍数与墨色）
  */
-internal fun drawStackedWatermark(canvas: Canvas, W: Int, H: Int, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, inkColor: Int = Color.WHITE, shadowColor: Int = Color.argb(OVERLAY_SHADOW_ALPHA, 0, 0, 0)) {
+internal fun drawStackedWatermark(canvas: Canvas, W: Int, H: Int, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, inkColor: Int = Color.WHITE, shadowColor: Int = Color.argb(OVERLAY_SHADOW_ALPHA, 0, 0, 0), watermark: WatermarkStyle = WatermarkStyle()) {
     // 无文字时不绘制
     if (lines.isEmpty()) return
 
@@ -636,7 +696,7 @@ internal fun drawStackedWatermark(canvas: Canvas, W: Int, H: Int, lines: List<St
     val shortSide = min(W.toFloat(), H.toFloat())  // 画布短边长度
     val bottomPad = shortSide * OVERLAY_BOTTOM_PAD_RATIO  // 文字区距底边的留白
     val lineGap = shortSide * OVERLAY_LINE_GAP_RATIO  // 行间距
-    val paints = stackedWatermarkPaints(lines, caption, unifyWatermark, customTypeface, shortSide, inkColor, shadowColor)
+    val paints = stackedWatermarkPaints(lines, caption, unifyWatermark, customTypeface, shortSide, inkColor, shadowColor, watermark)
 
     // 自底向上排布：末行贴住底部留白，其余行按各自行高依次上移
     var nextBottom = H - bottomPad  // 上一行（更靠下）的顶边位置
@@ -660,7 +720,7 @@ internal fun drawStackedWatermark(canvas: Canvas, W: Int, H: Int, lines: List<St
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
  * @param maxSide 缩略图最长边像素
  */
-fun createStyleThumb(source: Bitmap, style: FrameStyle, watermarkLines: List<String>, bgAlpha: Int, mainScale: Float, rotation: Int, caption: CaptionLine? = null, unifyWatermark: Boolean = false, customTypeface: Typeface? = null, maxSide: Int = THUMB_MAX_SIDE): Bitmap {
+fun createStyleThumb(source: Bitmap, style: FrameStyle, watermarkLines: List<String>, bgAlpha: Int, mainScale: Float, rotation: Int, caption: CaptionLine? = null, unifyWatermark: Boolean = false, customTypeface: Typeface? = null, maxSide: Int = THUMB_MAX_SIDE, watermark: WatermarkStyle = WatermarkStyle()): Bitmap {
     // 先按旋转后的尺寸计算缩放比例（90/270 会交换宽高）
     val swap = rotation % 180 != 0  // 是否交换宽高
     val rotatedW = if (swap) source.height else source.width  // 旋转后宽
@@ -679,7 +739,7 @@ fun createStyleThumb(source: Bitmap, style: FrameStyle, watermarkLines: List<Str
     }
 
     // 走正式渲染流程生成小图
-    val thumb = createFrame(small, watermarkLines, style, bgAlpha, mainScale, rotation, caption, unifyWatermark, customTypeface)
+    val thumb = createFrame(small, watermarkLines, style, bgAlpha, mainScale, rotation, caption, unifyWatermark, customTypeface, watermark)
 
     // 回收临时缩放图
     if (small !== source) small.recycle()
@@ -701,7 +761,7 @@ fun createStyleThumb(source: Bitmap, style: FrameStyle, watermarkLines: List<Str
  * @param unifyWatermark 是否统一两行文字的字体格式与颜色
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
  */
-private fun createDarkPlateFrame(source: Bitmap, watermarkLines: List<String>, mainScale: Float, rotation: Int, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?): Bitmap {
+private fun createDarkPlateFrame(source: Bitmap, watermarkLines: List<String>, mainScale: Float, rotation: Int, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, watermark: WatermarkStyle = WatermarkStyle()): Bitmap {
     // 若需要旋转，先得到旋转后的位图（90/270 会交换宽高）
     val rotated = if (rotation % 360 == 0) source else rotateBitmap(source, rotation)
 
@@ -753,7 +813,7 @@ private fun createDarkPlateFrame(source: Bitmap, watermarkLines: List<String>, m
     drawRoundedImage(canvas, rotated, rect, cornerRadius)
 
     // 在照片下方的文字带内绘制两行浅色文字
-    drawPlateWatermark(canvas, W, H, topPad + photoH, watermarkLines, caption, unifyWatermark, customTypeface)
+    drawPlateWatermark(canvas, W, H, topPad + photoH, watermarkLines, caption, unifyWatermark, customTypeface, watermark)
 
     // 回收临时旋转图（若不是原图）
     if (rotated !== source) rotated.recycle()
@@ -786,7 +846,7 @@ private fun drawRoundedImage(canvas: Canvas, source: Bitmap, rect: RectF, corner
  * @param unifyWatermark 是否统一两行文字的字体格式与颜色
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
  */
-private fun drawPlateWatermark(canvas: Canvas, W: Int, H: Int, photoBottom: Float, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?) {
+private fun drawPlateWatermark(canvas: Canvas, W: Int, H: Int, photoBottom: Float, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, watermark: WatermarkStyle = WatermarkStyle()) {
     // 文字带高度：照片底边到画布底边
     val bandH = H - photoBottom  // 文字带高度
     if (bandH <= 0f) return  // 照片铺满时没有地方放文字
@@ -813,8 +873,8 @@ private fun drawPlateWatermark(canvas: Canvas, W: Int, H: Int, photoBottom: Floa
     val brandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.LEFT  // 分段左对齐绘制，便于整行居中
         typeface = if (unifyWatermark) unified else styledTypeface(customTypeface ?: Typeface.SERIF, BRAND_STYLE)  // 统一字体或标题格式
-        color = DARK_TEXT_BRAND_COLOR  // 浅灰白
-        textSize = bandH * DARK_TEXT1_SIZE_RATIO  // 字号按带高计算
+        color = watermark.inkOr(DARK_TEXT_BRAND_COLOR)  // 浅灰白（自定义墨色时统一换色）
+        textSize = watermark.sizeOf(bandH * DARK_TEXT1_SIZE_RATIO)  // 字号按带高计算，再叠全局倍数
     }
     // 型号画笔：跟随系统默认字体，与品牌同字号同基线；统一风格或导入字体时同字体
     val modelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -858,8 +918,8 @@ private fun drawPlateWatermark(canvas: Canvas, W: Int, H: Int, photoBottom: Floa
                 customTypeface != null -> customTypeface  // 其他行使用导入字体
                 else -> Typeface.DEFAULT  // 系统默认字体
             }
-            color = if (unifyWatermark) DARK_TEXT_BRAND_COLOR else DARK_TEXT_PARAMS_COLOR  // 统一风格时与品牌行同色
-            textSize = bandH * DARK_TEXT2_SIZE_RATIO * (captionStyle?.sizeScale ?: 1f)  // 字号按带高计算，文案行叠加用户倍数
+            color = watermark.inkOr(if (unifyWatermark) DARK_TEXT_BRAND_COLOR else DARK_TEXT_PARAMS_COLOR)  // 统一风格时与品牌行同色
+            textSize = watermark.sizeOf(bandH * DARK_TEXT2_SIZE_RATIO, captionStyle?.sizeScale ?: 1f)  // 字号按带高计算，叠全局倍数与文案行倍数
         }
         val fm2 = paramsPaint.fontMetrics  // 参数行字体度量
         val baseline2 = photoBottom + bandH * line2Pos - (fm2.ascent + fm2.descent) / 2f  // 第2行基线
@@ -871,8 +931,8 @@ private fun drawPlateWatermark(canvas: Canvas, W: Int, H: Int, photoBottom: Floa
         val timePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER  // 整行居中
             typeface = if (unifyWatermark) unified else customTypeface ?: Typeface.DEFAULT  // 统一字体或系统默认字体
-            color = if (unifyWatermark) DARK_TEXT_BRAND_COLOR else DARK_TEXT_PARAMS_COLOR  // 统一风格时与品牌行同色
-            textSize = bandH * DARK_TEXT3_SIZE_RATIO  // 字号按带高计算
+            color = watermark.inkOr(if (unifyWatermark) DARK_TEXT_BRAND_COLOR else DARK_TEXT_PARAMS_COLOR)  // 统一风格时与品牌行同色
+            textSize = watermark.sizeOf(bandH * DARK_TEXT3_SIZE_RATIO)  // 字号按带高计算，再叠全局倍数
         }
         val fm3 = timePaint.fontMetrics  // 时间行字体度量
         val baseline3 = photoBottom + bandH * DARK_LINE3_POS_3 - (fm3.ascent + fm3.descent) / 2f  // 第3行基线
@@ -1067,8 +1127,9 @@ private fun drawDropShadow(
  * 在主体图底边与画布底边之间的边框区域内居中显示
  * @param unifyWatermark 是否统一两行文字的字体格式与透明度
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
+ * @param watermark 用户可调的水印样式（字号倍数与墨色）
  */
-private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String>, mainScale: Float, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?) {
+private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String>, mainScale: Float, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, watermark: WatermarkStyle = WatermarkStyle()) {
     // 如果没有水印文字，直接返回
     if (lines.isEmpty()) return
 
@@ -1100,8 +1161,8 @@ private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String
             customTypeface != null -> customTypeface  // 单行水印使用导入字体
             else -> Typeface.DEFAULT  // 系统默认字体
         }
-        paint.textSize = borderH * 0.3f * (captionStyle?.sizeScale ?: 1f)  // 字号：边框高度的 30%
-        paint.color = Color.WHITE  // 白色文字
+        paint.textSize = watermark.sizeOf(borderH * 0.3f, captionStyle?.sizeScale ?: 1f)  // 字号：边框高度的 30%，再叠全局倍数与文案行倍数
+        paint.color = watermark.inkOr(Color.WHITE)  // 白色文字（自定义墨色时替换）
         paint.alpha = 200  // 稍微透明
         val textY = borderCenterY + paint.textSize * 0.3f  // 文字基线修正
         canvas.drawText(lines[0], centerX, textY, paint)  // 绘制文字
@@ -1124,8 +1185,8 @@ private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String
                 customTypeface != null -> customTypeface  // 其他行使用导入字体
                 else -> Typeface.DEFAULT  // 系统默认字体
             }
-            paint.textSize = borderH * sizeRatios[index] * (rowStyle?.sizeScale ?: 1f)  // 字号按边框高度计算
-            paint.color = Color.WHITE  // 白色文字
+            paint.textSize = watermark.sizeOf(borderH * sizeRatios[index], rowStyle?.sizeScale ?: 1f)  // 字号按边框高度计算，再叠全局倍数
+            paint.color = watermark.inkOr(Color.WHITE)  // 白色文字（自定义墨色时替换）
             paint.alpha = if (unifyWatermark) 240 else alphas[index]  // 统一风格时所有行同透明度
             // 用字体度量把行的视觉中心对齐到目标位置，避免不同字号下基线偏差
             val fm = paint.fontMetrics  // 字体度量

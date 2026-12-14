@@ -52,6 +52,7 @@ data class FrameUiState(
     val customWatermark: String = "",         // 用户输入的水印
     val style: FrameStyle = FrameStyle.GRADIENT,      // 当前相框风格
     val screen: AppScreen = AppScreen.FRAME,          // 当前显示的页面
+    val settingsFrom: AppScreen = AppScreen.FRAME,    // 进入设置页的来源页，退出时原路返回
     val saveTreeUri: Uri? = null,             // 自定义保存目录，null 表示保存到系统相册
     val saveDirLabel: String = "",            // 自定义目录的可读路径文本
     val saveDirGranted: Boolean = true,       // 自定义目录的持久化授权是否仍有效
@@ -61,6 +62,8 @@ data class FrameUiState(
     val captionPresetIndex: Int = 0,          // 当前选中并生效的日期文案配置序号
     val unifyStyleEnabled: Boolean = false,   // 是否统一各水印行的字体格式、字间距与透明度
     val unifyStyles: Set<FrameStyle> = FrameStyle.entries.toSet(),  // 统一风格生效的相框风格
+    val watermarkScale: Float = 1f,             // 水印字号全局倍数（相框与拼图共用，1 为各风格原有字号）
+    val watermarkInk: WatermarkInk = WatermarkInk.DEFAULT,  // 水印墨色预设，DEFAULT 表示跟随风格/底板原有墨色
     val customFontName: String? = null,       // 已导入字体的展示名称，null 表示系统默认字体
     val customFontPath: String? = null,       // 已导入字体的私有文件路径
     val bgAlpha: Float = DEFAULT_BG_ALPHA.toFloat(),  // 背景透明度 (0-255)
@@ -137,6 +140,9 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                 .mapNotNull { name -> FrameStyle.entries.firstOrNull { it.name == name } }
                 .toSet()
             val fullResExport = AppPrefs.loadExportFullRes(app)
+            // 水印字号倍数与墨色预设（相框与拼图共用一份）
+            val wmScale = AppPrefs.loadWatermarkScale(app)
+            val wmInk = AppPrefs.loadWatermarkInk(app)
             // 自定义字体（大字体文件解析可达上百毫秒）
             val fontPath = AppPrefs.loadFontPath(app)
             val typeface = FontManager.loadTypeface(fontPath)
@@ -159,6 +165,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                     captionPresetIndex = activePreset,
                     unifyStyleEnabled = unifyEnabled,
                     unifyStyles = unifyStyles,
+                    watermarkScale = wmScale,
+                    watermarkInk = wmInk,
                     exportFullRes = fullResExport,
                     customFontPath = if (typeface != null) fontPath else null,
                     customFontName = fontName
@@ -167,10 +175,11 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    /** 打开设置页 */
+    /** 打开设置页：记下来源页，退出时才能回拼图页而不是相框页 */
     fun openSettings() {
         refreshSaveLocation()  // 进入前刷新，反映用户在系统里撤销授权等外部变化
-        _uiState.update { it.copy(screen = AppScreen.SETTINGS) }
+        val from = _uiState.value.screen  // 当前页即来源页
+        _uiState.update { it.copy(screen = AppScreen.SETTINGS, settingsFrom = from) }
     }
 
     /** 后台刷新自定义保存目录的展示信息与授权状态 */
@@ -188,9 +197,9 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    /** 返回相框页 */
+    /** 退出设置页：回到进入前的那一页（相框或拼图） */
     fun closeSettings() {
-        _uiState.update { it.copy(screen = AppScreen.FRAME) }
+        _uiState.update { it.copy(screen = it.settingsFrom) }
     }
 
     /** 用户选定自定义保存目录：申请持久化授权并写入偏好 */
@@ -403,6 +412,31 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         reRenderFrame()  // 字号变化，重新渲染
     }
 
+    /** 水印字号全局倍数拖动中：只改内存状态（拼图预览实时跟变），相框等松手再重渲染 */
+    fun onWatermarkScaleChanged(scale: Float) {
+        _uiState.update {
+            it.copy(watermarkScale = scale.coerceIn(WATERMARK_SCALE_MIN, WATERMARK_SCALE_MAX))  // 夹在可用区间
+        }
+    }
+
+    /** 水印字号全局倍数拖动结束：持久化并重渲染相框成图与风格预览条 */
+    fun onWatermarkScaleChangeFinished() {
+        AppPrefs.saveWatermarkScale(getApplication(), _uiState.value.watermarkScale)  // 落盘最终倍数
+        reRenderFrame()  // 字号变化，重新渲染
+    }
+
+    /** 切换水印墨色预设：立即持久化并重渲染，相框与拼图同时跟变 */
+    fun onWatermarkInkChanged(ink: WatermarkInk) {
+        if (_uiState.value.watermarkInk == ink) return  // 重复选择不处理
+        AppPrefs.saveWatermarkInk(getApplication(), ink)  // 按枚举名持久化
+        _uiState.update { it.copy(watermarkInk = ink) }  // 更新界面状态
+        reRenderFrame()  // 墨色变化，重新渲染
+    }
+
+    /** 当前水印样式（字号倍数 + 自定义墨色）：相框四条绘制路径与拼图共用这一份 */
+    private fun wmStyle(): WatermarkStyle =
+        WatermarkStyle(_uiState.value.watermarkScale, _uiState.value.watermarkInk.color)
+
     /** 切换当前配置是否按年月日展示天数差 */
     fun onCaptionYmdChanged(enabled: Boolean) {
         val index = _uiState.value.captionPresetIndex  // 当前选中的配置序号
@@ -539,7 +573,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                                 rotation = state.totalRotation,
                                 caption = resolveCaption(),
                                 unifyWatermark = isUnified(state.style),
-                                customTypeface = customTypeface
+                                customTypeface = customTypeface,
+                                watermark = wmStyle()
                             )
                         }
                     } catch (e: Throwable) {  // 含 OutOfMemoryError：大图合成失败回退预览图
@@ -682,7 +717,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
             lines = watermarkLinesFor(collageExif, style),  // 该风格的水印文本行
             caption = captionFor(collageExif),  // 日期文案行与字体格式
             unify = isUnified(style),  // 该风格是否启用统一水印风格
-            typeface = customTypeface  // 已导入字体
+            typeface = customTypeface,  // 已导入字体
+            style = wmStyle()  // 字号倍数与墨色与相框完全同源
         )
         // 色带高度按真实文本与字体度量现量，文字越少照片能占的高度越大
         return wm.copy(band = collageWatermarkBand(_uiState.value.collageRatio, wm))
@@ -930,7 +966,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     private suspend fun composeAndShow(b: Bitmap, wmLines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, refreshThumbs: Boolean) {
         val state = _uiState.value
         val composed = withContext(Dispatchers.IO) {
-            createFrame(b, wmLines, state.style, state.bgAlpha.toInt(), state.mainScale, state.rotation, caption, unifyWatermark, customTypeface)
+            createFrame(b, wmLines, state.style, state.bgAlpha.toInt(), state.mainScale, state.rotation, caption, unifyWatermark, customTypeface, wmStyle())
         }
         // 已被更新的渲染任务取消时，丢弃本次结果，避免旧结果覆盖新结果
         if (!coroutineContext.isActive) {
@@ -972,7 +1008,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                         state.rotation,
                         caption,  // 日期文案字体格式
                         isUnified(style),  // 该风格是否启用统一水印风格
-                        customTypeface  // 已导入字体
+                        customTypeface,  // 已导入字体
+                        watermark = wmStyle()  // 水印字号倍数与墨色
                     )
                 )
             }
