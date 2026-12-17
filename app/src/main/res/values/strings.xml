@@ -93,6 +93,7 @@
     <string name="action_import_font">导入字体</string>
     <string name="action_reset_font">恢复默认</string>
     <string name="font_import_failed">字体导入失败，请确认文件为 ttf / otf</string>
+    <string name="font_missing_glyphs">该字体缺少「%1$s」等字形，这些字符仍会用系统字体显示</string>
     <string name="settings_save_location_title">保存位置</string>
     <string name="label_save_location">当前保存位置</string>
     <string name="save_location_default">系统相册（Pictures）</string>

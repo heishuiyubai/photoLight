@@ -32,6 +32,9 @@ object FontManager {
     /** 支持的字体后缀 */
     private val FONT_EXTENSIONS = setOf("ttf", "otf")
 
+    /** 字形探测样本：水印一定会用到的数字与参数符号（中文来自用户当前文案，另行传入） */
+    private const val GLYPH_SAMPLE = "0123456789/:.-·ISOmmtF"
+
     /**
      * 把文件选择器返回的字体复制为临时文件，等待调用方校验
      * @return 复制成功返回待提交信息；读取失败或文件为空时返回 null
@@ -114,6 +117,132 @@ object FontManager {
             val family = FontFamily.Builder(font).build()  // 构造字体家族
             Typeface.CustomFallbackBuilder(family).build()  // 组合系统回退字体
         }.getOrNull()
+    }
+
+    /**
+     * 探测导入字体自身缺了哪些字形：缺字部分绘制时会被系统字体逐字补上，导致一行里混排两种字体
+     * 不用 Paint.hasGlyph——它把系统回退算进去，永远查不出缺字；这里直接读字体文件的 cmap 表
+     * @param extraText 当前水印会真实绘制的文字（自定义水印与日期文案），只查这些字才不会误报
+     * @return 缺失字符样本串（最多 6 个，空格分隔）；覆盖完整、文件或表结构无法解析时返回 null
+     */
+    fun missingGlyphs(path: String?, extraText: String?): String? {
+        val file = path?.let { File(it) }?.takeIf { it.exists() } ?: return null  // 字体文件缺失无需检测
+        val bytes = runCatching { file.readBytes() }.getOrNull() ?: return null  // 读取失败放弃检测
+        val cmapOffset = findTable(bytes, "cmap") ?: return null  // 没有 cmap 表说明不是 sfnt 字体
+        val sub = pickCmapSubtable(bytes, cmapOffset) ?: return null  // 选不出可读子表同样放弃
+        val format = u16(bytes, sub)  // 子表格式决定按哪套算法查字形
+        if (format != 4 && format != 12) return null  // 其余格式少见，不在此支持范围内
+        // 固定样本 + 用户当前文案，去空白后逐字探测
+        val probe = GLYPH_SAMPLE + (extraText?.filterNot { it.isWhitespace() } ?: "")
+        val missing = LinkedHashSet<Char>()  // 缺失字符，保持出现顺序并自动去重
+        probe.forEach { ch ->
+            val covered = if (format == 4) coversFormat4(bytes, sub, ch.code) else coversFormat12(bytes, sub, ch.code)
+            if (!covered) missing.add(ch)  // 字体自身没有该字形即记为缺失
+        }
+        if (missing.isEmpty()) return null  // 全覆盖时无需提示
+        // 只取前六个样本，避免提示语过长
+        return missing.take(6).joinToString(" ")
+    }
+
+    /** 大端读字体文件里的 uint16，越界返回 -1 便于上层直接放弃 */
+    private fun u16(bytes: ByteArray, at: Int): Int =
+        if (at < 0 || at + 1 >= bytes.size) -1
+        else ((bytes[at].toInt() and 0xFF) shl 8) or (bytes[at + 1].toInt() and 0xFF)
+
+    /** 大端读字体文件里的 uint32，越界返回 -1 */
+    private fun u32(bytes: ByteArray, at: Int): Int {
+        if (at < 0 || at + 3 >= bytes.size) return -1  // 越界视为不可用
+        return ((bytes[at].toInt() and 0xFF) shl 24) or
+            ((bytes[at + 1].toInt() and 0xFF) shl 16) or
+            ((bytes[at + 2].toInt() and 0xFF) shl 8) or
+            (bytes[at + 3].toInt() and 0xFF)
+    }
+
+    /**
+     * 在 sfnt 表目录里定位指定表：字体集合（ttcf）时取第一份子字体
+     * @return 该表在文件内的起始偏移，找不到返回 null
+     */
+    private fun findTable(bytes: ByteArray, tag: String): Int? {
+        if (bytes.size < 12) return null  // 连表头都不完整
+        var start = 0  // 表目录起始偏移
+        // 字体集合头部：tag(4) + version(4) + numFonts(4) + offsets[]，取第一个偏移
+        if (String(bytes, 0, 4, Charsets.ISO_8859_1) == "ttcf") {
+            start = u32(bytes, 12).takeIf { it > 0 } ?: return null
+        }
+        val numTables = u16(bytes, start + 4).takeIf { it in 1..512 } ?: return null  // 表数量合理性检查
+        for (i in 0 until numTables) {
+            val record = start + 12 + i * 16  // 每条表记录 16 字节
+            if (record + 12 > bytes.size) return null  // 文件被截断，表目录读不完
+            if (String(bytes, record, 4, Charsets.ISO_8859_1) == tag) return u32(bytes, record + 8)  // 偏移在第 8~11 字节
+        }
+        return null
+    }
+
+    /**
+     * 从 cmap 编码记录里挑一个可读子表：优先 Unicode 全量映射，其次 BMP 映射
+     * @return 子表起始偏移，没有可用子表返回 null
+     */
+    private fun pickCmapSubtable(bytes: ByteArray, cmapOffset: Int): Int? {
+        val numTables = u16(bytes, cmapOffset + 2).takeIf { it in 1..64 } ?: return null  // 编码记录条数
+        var best: Int? = null  // 目前最优子表偏移
+        var bestScore = 0  // 优先级分值
+        for (i in 0 until numTables) {
+            val record = cmapOffset + 4 + i * 8  // 每条记录 8 字节
+            val platform = u16(bytes, record)  // 平台号
+            val encoding = u16(bytes, record + 2)  // 编码号
+            // 分值：Windows Unicode 全量 > 其他 Unicode > Windows BMP
+            val score = when {
+                platform == 3 && encoding == 10 -> 3
+                platform == 0 -> 2
+                platform == 3 && encoding == 1 -> 1
+                else -> 0
+            }
+            if (score > bestScore) {
+                bestScore = score
+                best = cmapOffset + u32(bytes, record + 4)  // 子表偏移相对 cmap 表起始
+            }
+        }
+        return best?.takeIf { it > 0 }
+    }
+
+    /** format 4（BMP 分段映射）：定位码点所属分段并按 idDelta / idRangeOffset 还原字形编号 */
+    private fun coversFormat4(bytes: ByteArray, sub: Int, codePoint: Int): Boolean {
+        if (codePoint > 0xFFFF) return false  // 该子表不含辅助平面
+        val rawSeg = u16(bytes, sub + 6)  // segCountX2：字段存的是段数的两倍
+        if (rawSeg !in 2..0xFFFE || rawSeg % 2 != 0) return false  // 非偶数或明显异常时不可信
+        val segCount = rawSeg / 2  // 实际分段数
+        val ends = sub + 14  // endCode[] 起始（子表头共 14 字节）
+        val starts = ends + segCount * 2 + 2  // endCode[] 之后只有 2 字节保留区
+        val deltas = starts + segCount * 2  // idDelta[] 起始
+        val ranges = deltas + segCount * 2  // idRangeOffset[] 起始
+        if (ranges + segCount * 2 > bytes.size) return false  // 数组超出文件长度说明表不可读
+        for (i in 0 until segCount) {
+            val end = u16(bytes, ends + i * 2)  // 本段结束码点
+            if (end < 0 || codePoint > end) continue  // 码点不在本段
+            val start = u16(bytes, starts + i * 2)  // 本段起始码点
+            if (start < 0 || codePoint < start) return false  // 落在段间隙，视为缺字
+            val delta = u16(bytes, deltas + i * 2)  // 字形编号偏移
+            val rangeOffset = u16(bytes, ranges + i * 2)  // 字形数组偏移
+            if (rangeOffset < 0) return false  // 越界读不出，按缺字处理
+            if (rangeOffset == 0) return ((codePoint + delta) and 0xFFFF) != 0  // 整段按 delta 直接映射
+            // glyphIdArray 位置 = 本项地址 + idRangeOffset + 2×(码点 − 段首)
+            val gid = u16(bytes, ranges + i * 2 + rangeOffset + (codePoint - start) * 2)
+            return gid > 0 && ((gid + delta) and 0xFFFF) != 0  // 0 表示 .notdef
+        }
+        return false
+    }
+
+    /** format 12（全码点分段映射）：顺序扫描分组区间，命中且起始字形非 0 即覆盖 */
+    private fun coversFormat12(bytes: ByteArray, sub: Int, codePoint: Int): Boolean {
+        val nGroups = u32(bytes, sub + 12).takeIf { it in 1..100000 } ?: return false  // 分组数量
+        for (i in 0 until nGroups) {
+            val group = sub + 16 + i * 12  // 每组 12 字节
+            val start = u32(bytes, group)  // 起始码点
+            val end = u32(bytes, group + 4)  // 结束码点
+            if (start < 0 || end < 0 || codePoint < start || codePoint > end) continue
+            return u32(bytes, group + 8) > 0  // 起始字形编号为 0 即 .notdef，视为缺字
+        }
+        return false
     }
 
     /** 删除指定字体文件（恢复默认或清理失效配置时调用） */

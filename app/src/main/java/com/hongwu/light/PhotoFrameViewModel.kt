@@ -514,10 +514,20 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
             // 持久化字体路径与展示名称
             AppPrefs.saveFontPath(app, imported.path)
             AppPrefs.saveFontName(app, imported.displayName)
+            // 字形覆盖探测：缺字时系统会逐字回退成系统字体，主动提示避免用户以为字体没生效
+            // 只查当前会画出来的文字：固定数字符号 + 自定义水印 + 日期文案
+            val probeText = _uiState.value.let { it.customWatermark + (it.captionPreview ?: "") }
+            val gaps = withContext(Dispatchers.IO) { FontManager.missingGlyphs(imported.path, probeText) }
             // 更新内存中的字体与界面状态
             customTypeface = typeface
             _uiState.update {
-                it.copy(isLoading = false, customFontPath = imported.path, customFontName = imported.displayName)
+                it.copy(
+                    isLoading = false,
+                    customFontPath = imported.path,
+                    customFontName = imported.displayName,
+                    messageResId = if (gaps == null) null else R.string.font_missing_glyphs,  // 无缺字时不弹提示
+                    messageArgs = if (gaps == null) emptyList() else listOf(gaps)  // 提示里带上缺失样本
+                )
             }
             reRenderFrame()  // 字体变化后重新合成
         }
