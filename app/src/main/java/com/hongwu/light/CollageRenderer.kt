@@ -268,19 +268,26 @@ private fun collageCornerRadius(cell: RectF, geometry: CollageGeometry): Float =
     geometry.corner.coerceIn(COLLAGE_CORNER_MIN, COLLAGE_CORNER_MAX) * min(cell.width(), cell.height())
 
 /**
- * 生成"整格减去圆角格"的路径，也就是需要拿底板色补掉的四个角
- * 不用 canvas.clipPath 裁圆角：软件画布的 clipPath 不做抗锯齿，导出图的圆弧会呈明显锯齿，
- * 而补角是一次带抗锯齿的填充，预览（硬件画布）与导出（软件画布）的结果完全一致
- * @return 四个角的填充区路径；半径不足时返回 null 表示不用补
+ * 生成"补掉四角"的遮罩路径：外面一圈方框减去中间的圆角格，剩下来的就是四个角
+ * 两个关键点：
+ * 1. 用奇偶填充（EVEN_ODD）而不是 Path.op 布尔相减——方框与内切圆角框处处相切，
+ *    布尔运算在相切处容易留下没减干净的碎角，而奇偶填充只看圈数，结果完全确定；
+ * 2. 外轮廓必须向外胀出 bleed 再靠调用方的 clipRect 切齐格子边，不能就用格子矩形本身：
+ *    轮廓自己的抗锯齿半透明带会压在照片边上，沿整格留下一圈直角的印子（圆角反而是好的）
+ * @param bleed 外轮廓向外胀出的像素，只需盖过一条抗锯齿带
+ * @return 四角遮罩；半径为 0 时返回 null 表示这格按直角画，不用补
  */
-private fun roundCornerMask(cell: RectF, radius: Float): Path? {
+private fun roundCornerMask(cell: RectF, radius: Float, bleed: Float): Path? {
     if (radius <= 0f) return null                                 // 直角无需补角
-    val mask = Path().apply { addRect(cell, Path.Direction.CW) }  // 先取整格
-    val keep = Path().apply { addRoundRect(cell, radius, radius, Path.Direction.CW) }  // 照片要保留的圆角区
-    // 两路布尔相减后只剩四角，比手动拼四块扇形可靠；布尔运算失败时宁可不补角，
-    // 也不能留着整格路径把照片整个盖掉
-    if (!mask.op(keep, Path.Op.DIFFERENCE)) return null
-    return mask
+    return Path().apply {
+        fillType = Path.FillType.EVEN_ODD                         // 被圈住奇数次的区域才填，即两框之间的四角
+        addRect(
+            cell.left - bleed, cell.top - bleed,
+            cell.right + bleed, cell.bottom + bleed,
+            Path.Direction.CW
+        )                                                         // 外轮廓：整格外胀一圈
+        addRoundRect(cell, radius, radius, Path.Direction.CW)      // 内轮廓：照片要保留的圆角区
+    }
 }
 
 /**
@@ -354,6 +361,7 @@ fun drawCollage(
     paint.color = plate.color                               // 底板颜色
     canvas.drawRect(0f, 0f, w, h, paint)                    // 铺底板
     val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = plate.color }  // 补圆角用的画笔，颜色与底板一致
+    val bleed = max(1f, min(w, h) / 400f)  // 遮罩外轮廓的胀出量：够盖过一条抗锯齿带即可，预览与导出都留得住
 
     val stroke = (w / 300f).coerceIn(2f, 9f)                // 选中框线宽随画幅等比变化，预览与导出粗细一致
     val inset = stroke / 2f                                 // 描边中心线内缩半个线宽，正好压在格子轮廓上
@@ -374,7 +382,14 @@ fun drawCollage(
         if (photo.rotation != 0) canvas.rotate(photo.rotation.toFloat(), placement.second.centerX(), placement.second.centerY())
         canvas.drawBitmap(photo.bitmap, placement.first, placement.second, paint)  // 按原图比例摆放
         canvas.restore()
-        roundCornerMask(cell, radius)?.let { canvas.drawPath(it, maskPaint) }  // 用底板色补掉四角，照片就成了圆角
+        roundCornerMask(cell, radius, bleed)?.let { mask ->
+            // 补角单独一层裁切在格子里：外轮廓胀出格外的部分被切掉，就不会蹭到邻格或水印带；
+            // 这一层不带旋转，遮罩始终正着贴合格子
+            canvas.save()
+            canvas.clipRect(cell)
+            canvas.drawPath(mask, maskPaint)
+            canvas.restore()
+        }
         if (photo.slot == selectedSlot) {                         // 仅界面需要选中提示
             frame.color = selectionColor
             val box = RectF(cell).apply { inset(inset, inset) }   // 内缩半个线宽，虚线正好压在格子轮廓上
