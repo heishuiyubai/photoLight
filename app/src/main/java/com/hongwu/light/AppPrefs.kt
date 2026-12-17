@@ -7,7 +7,7 @@ import android.provider.DocumentsContract
 import android.util.Log
 
 /**
- * 应用偏好统一存取：水印/日期文案/字体设置 + 自定义保存目录
+ * 应用偏好统一存取：水印/日期文案/字体设置 + 自定义保存目录与导出文件名前缀
  * 原 WatermarkPrefs 与 SaveLocationPrefs 两个对象共用同一个 SharedPreferences
  * 文件却各自定义实例入口，现已合并为单一入口，避免键名冲突与重复的 prefs() 样板。
  * 命名约定：按配置分槽的键用 slotKey() 生成，如 day_count_start_1。
@@ -80,6 +80,9 @@ object AppPrefs {
 
     /** 自定义保存目录的键，未写入时表示保存到系统相册 */
     private const val KEY_TREE_URI = "custom_tree_uri"
+
+    /** 导出文件名前缀的键，空串表示沿用默认前缀 */
+    private const val KEY_FILE_PREFIX = "file_name_prefix"
 
     // -------- 读取与写入 --------
 
@@ -297,6 +300,17 @@ object AppPrefs {
     fun saveExportFullRes(context: Context, enabled: Boolean) {
         prefs(context).edit()
             .putBoolean(KEY_EXPORT_FULL_RES, enabled)
+            .apply()
+    }
+
+    /** 读取导出文件名前缀，未设置时返回空串（由保存逻辑回退默认前缀） */
+    fun loadFilePrefix(context: Context): String =
+        prefs(context).getString(KEY_FILE_PREFIX, "").orEmpty()
+
+    /** 写入导出文件名前缀：原样存用户输入，落盘文件名时再净化，避免边打字边被裁字符 */
+    fun saveFilePrefix(context: Context, prefix: String) {
+        prefs(context).edit()
+            .putString(KEY_FILE_PREFIX, prefix)
             .apply()
     }
 

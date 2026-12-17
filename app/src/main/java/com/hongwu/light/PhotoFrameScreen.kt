@@ -1339,7 +1339,7 @@ private fun WatermarkSettingsSection(uiState: FrameUiState, viewModel: PhotoFram
     }
 }
 
-/** 设置页·保存位置分区：自定义目录展示 / 选择 / 恢复默认 */
+/** 设置页·保存位置分区：自定义目录展示 / 选择 / 恢复默认 + 导出文件名前缀 */
 @Composable
 private fun SaveLocationSettingsSection(
     uiState: FrameUiState,
@@ -1391,6 +1391,33 @@ private fun SaveLocationSettingsSection(
     // 行为说明：自定义目录与相册索引的关系
     Text(
         text = stringResource(R.string.save_location_hint),
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+
+    Spacer(modifier = Modifier.height(20.dp))
+    HorizontalDivider()  // 保存位置与文件名前缀之间的分隔
+    Spacer(modifier = Modifier.height(16.dp))
+
+    // 导出文件名前缀：留空即用默认前缀，非法字符在拼文件名时才过滤
+    OutlinedTextField(
+        value = uiState.fileNamePrefix,
+        onValueChange = viewModel::onFileNamePrefixChanged,
+        label = { Text(stringResource(R.string.file_prefix_label)) },
+        placeholder = { Text(DEFAULT_FILE_PREFIX) },  // 留空时实际生效的默认前缀，直接复用常量避免文案与代码漂移
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth()
+    )
+    Spacer(modifier = Modifier.height(6.dp))
+    // 直接展示净化后的前缀，用户能立刻看出输入是否被系统接受
+    Text(
+        text = stringResource(R.string.file_prefix_sample, sanitizeFilePrefix(uiState.fileNamePrefix)),
+        fontSize = 13.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(
+        text = stringResource(R.string.file_prefix_hint),
         fontSize = 13.sp,
         color = MaterialTheme.colorScheme.onSurfaceVariant
     )

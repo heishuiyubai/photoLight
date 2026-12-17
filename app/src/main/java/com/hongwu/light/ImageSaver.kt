@@ -19,6 +19,35 @@ private const val TAG = "ImageSaver"
 /** JPEG 保存质量 (0-100)，照片类图像 95 可在体积与画质间取得平衡 */
 private const val SAVE_QUALITY = 95
 
+/** 未设置前缀时使用的默认文件名前缀 */
+const val DEFAULT_FILE_PREFIX = "framed"
+
+/** 文件名前缀的最大保留长度，避免文件名过长被系统截断出意外后缀 */
+private const val PREFIX_MAX_LEN = 32
+
+/** 文件系统不接受的姓名字符（路径分隔符与 Windows 保留字符） */
+private const val ILLEGAL_NAME_CHARS = "/\\:*?\"<>|"
+
+/**
+ * 净化用户输入的文件名前缀：过滤非法字符，空输入回退默认前缀
+ * 只过滤字符不改大小写，用户写什么前缀落盘就是什么前缀
+ */
+fun sanitizeFilePrefix(raw: String?): String {
+    // 去掉非法字符与控制字符（中间空格保留，首尾的空白与点一起裁掉，避免 ". ." 裁完点又露出空白）
+    val cleaned = raw
+        .orEmpty()
+        .filterNot { it in ILLEGAL_NAME_CHARS || it.code < 32 }
+        .trim { it == ' ' || it == '.' }
+    // 超长前缀截断，避免文件名过长被系统改名；截断不能把表情符号的代理对切一半
+    val cut = cleaned.take(PREFIX_MAX_LEN).let { if (it.lastOrNull()?.isHighSurrogate() == true) it.dropLast(1) else it }
+    // 全被过滤掉时回退默认前缀，避免出现 "_时间戳" 这种无主文件名
+    return cut.ifEmpty { DEFAULT_FILE_PREFIX }
+}
+
+/** 拼出导出文件名：净化后的前缀 + 时间戳 + 格式后缀 */
+fun buildExportFileName(prefix: String?, timestamp: Long, ext: String): String =
+    "${sanitizeFilePrefix(prefix)}_$timestamp.$ext"
+
 /** 图片导出格式规则：PNG（无损）或 JPG（有损压缩，体积小） */
 enum class ExportFormat(val label: String) {
     PNG("PNG"),  // 无损格式，保留 Alpha 通道，文件较大
@@ -32,26 +61,30 @@ enum class ExportFormat(val label: String) {
  * @param bitmap 已合成好的相框图片
  * @param format 导出格式规则（PNG/JPG），默认 JPG
  * @param treeUri 自定义保存目录（SAF 树 Uri），为 null 时保存到系统相册
+ * @param prefix 导出文件名前缀（设置页可改），空串或全非法字符时回退默认前缀
  * @return 是否保存成功
  */
 fun saveComposedImage(
     context: Context,
     bitmap: Bitmap,
     format: ExportFormat = ExportFormat.JPG,
-    treeUri: Uri? = null
+    treeUri: Uri? = null,
+    prefix: String? = null
 ): Boolean {
     val timestamp = System.currentTimeMillis()  // 时间戳：用于文件名与 EXIF 时间
     // 根据所选格式确定文件扩展名、MIME 类型与压缩格式
     val ext = if (format == ExportFormat.PNG) "png" else "jpg"  // 文件扩展名
     val mime = if (format == ExportFormat.PNG) "image/png" else "image/jpeg"  // MIME 类型
     val compressFormat = if (format == ExportFormat.PNG) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG  // 系统压缩格式
+    // 本次导出统一的文件名：相册与自定义目录用同一个，便于对照
+    val fileName = buildExportFileName(prefix, timestamp, ext)
 
     // 未设置自定义目录时走 MediaStore，保证图片一定进入系统相册
     return if (treeUri == null) {
-        saveToGallery(context, bitmap, timestamp, ext, mime, compressFormat)
+        saveToGallery(context, bitmap, timestamp, fileName, mime, compressFormat)
     } else {
         // 已设置自定义目录时写入用户授权的文件夹
-        saveToTreeDir(context, bitmap, treeUri, timestamp, ext, mime, compressFormat)
+        saveToTreeDir(context, bitmap, treeUri, fileName, mime, compressFormat)
     }
 }
 
@@ -62,12 +95,12 @@ private fun saveToGallery(
     context: Context,
     bitmap: Bitmap,
     timestamp: Long,
-    ext: String,
+    fileName: String,
     mime: String,
     compressFormat: Bitmap.CompressFormat
 ): Boolean {
     val contentValues = ContentValues().apply {
-        put(MediaStore.Images.Media.DISPLAY_NAME, "framed_$timestamp.$ext")  // 文件名（含格式后缀）
+        put(MediaStore.Images.Media.DISPLAY_NAME, fileName)  // 文件名（前缀_时间戳.后缀）
         put(MediaStore.Images.Media.MIME_TYPE, mime)  // MIME 类型
         put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES)  // 保存路径：Pictures
         put(MediaStore.Images.Media.DATE_ADDED, timestamp / 1000)  // 添加时间（秒）
@@ -108,13 +141,11 @@ private fun saveToTreeDir(
     context: Context,
     bitmap: Bitmap,
     treeUri: Uri,
-    timestamp: Long,
-    ext: String,
+    fileName: String,
     mime: String,
     compressFormat: Bitmap.CompressFormat
 ): Boolean {
     val resolver = context.contentResolver  // 获取内容解析器
-    val fileName = "framed_$timestamp.$ext"  // 文件名（含格式后缀）
 
     // 由树 Uri 还原出该目录的文档 Uri，作为创建文件的父节点
     val treeDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()

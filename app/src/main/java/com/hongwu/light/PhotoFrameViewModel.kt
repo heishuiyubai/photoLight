@@ -56,6 +56,7 @@ data class FrameUiState(
     val saveTreeUri: Uri? = null,             // 自定义保存目录，null 表示保存到系统相册
     val saveDirLabel: String = "",            // 自定义目录的可读路径文本
     val saveDirGranted: Boolean = true,       // 自定义目录的持久化授权是否仍有效
+    val fileNamePrefix: String = "",          // 导出文件名前缀，空串表示沿用默认前缀
     val showShotTime: Boolean = false,        // 是否在拍摄参数位置展示拍摄时间
     val dayCountEnabled: Boolean = false,     // 是否启用日期文案（如"小朋友出生88天"）
     val captionPresets: List<CaptionPreset> = List(AppPrefs.CAPTION_PRESET_COUNT) { CaptionPreset() },  // 三套可切换的日期文案配置
@@ -118,8 +119,9 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         // 放到 IO 线程执行，避免拖慢首帧（冷启动卡顿）
         restoreJob = viewModelScope.launch(Dispatchers.IO) {
             val app = getApplication<Application>()
-            // 保存位置
+            // 保存位置与导出文件名前缀
             val treeUri = AppPrefs.loadTreeUri(app)
+            val filePrefix = AppPrefs.loadFilePrefix(app)
             // 水印与日期文案设置
             val showShotTime = AppPrefs.loadShowShotTime(app)
             val dayCountEnabled = AppPrefs.loadDayCountEnabled(app)
@@ -159,6 +161,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                     saveTreeUri = treeUri,  // 自定义目录
                     saveDirLabel = treeUri?.let { u -> describeTreeUri(app, u) } ?: "",  // 可读路径
                     saveDirGranted = treeUri?.let { u -> AppPrefs.hasPermission(app, u) } ?: true,  // 授权状态
+                    fileNamePrefix = filePrefix,  // 导出文件名前缀
                     showShotTime = showShotTime,
                     dayCountEnabled = dayCountEnabled,
                     captionPresets = presets,
@@ -222,6 +225,13 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.value.saveTreeUri?.let { AppPrefs.releasePermission(app, it) }  // 释放持久化授权
         AppPrefs.saveTreeUri(app, null)  // 清空偏好
         _uiState.update { it.copy(saveTreeUri = null, saveDirLabel = "", saveDirGranted = true) }
+    }
+
+    /** 修改导出文件名前缀：原样持久化用户输入，非法字符在拼文件名时才过滤，便于用户看清自己写了什么 */
+    fun onFileNamePrefixChanged(text: String) {
+        if (_uiState.value.fileNamePrefix == text) return  // 文本未变化不写盘
+        AppPrefs.saveFilePrefix(getApplication(), text)  // 持久化前缀
+        _uiState.update { it.copy(fileNamePrefix = text) }  // 更新状态（不影响预览，无需重渲染）
     }
 
     /** 选中图片后：加载图片、读取 EXIF、合成相框 */
@@ -598,7 +608,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
 
-            val success = withContext(Dispatchers.IO) { saveComposedImage(app, exportBmp, format, treeUri) }
+            val success = withContext(Dispatchers.IO) { saveComposedImage(app, exportBmp, format, treeUri, state.fileNamePrefix) }
 
             // 临时导出图 Compose 从未绘制过，无需延迟直接回收
             if (tempExport) exportBmp.recycle()
@@ -903,7 +913,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
             val composed = withContext(Dispatchers.IO) {
                 createCollage(exportPhotos, state.collageLayout, state.collageRatio, state.collagePlate, wm)
             }
-            val ok = withContext(Dispatchers.IO) { saveComposedImage(app, composed, format, treeUri) }
+            val ok = withContext(Dispatchers.IO) { saveComposedImage(app, composed, format, treeUri, state.fileNamePrefix) }
             // 回收导出临时位图与合成图：预览位图仍显示在界面上，不能在这里回收
             withContext(Dispatchers.IO) { fresh.forEach { it.recycle() } }
             composed.recycle()

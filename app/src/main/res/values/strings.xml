@@ -101,6 +101,9 @@
     <string name="action_reset_dir">恢复默认</string>
     <string name="save_location_hint">选择自定义目录后，图片将写入该文件夹并使用相同文件名。若目录不在相册扫描范围内，图片可能不会出现在系统相册中；恢复默认后重新保存到系统相册。</string>
     <string name="save_location_revoked">目录授权已失效，请重新选择目录</string>
+    <string name="file_prefix_label">文件名前缀</string>
+    <string name="file_prefix_sample">当前前缀：%1$s</string>
+    <string name="file_prefix_hint">导出文件名为「前缀_时间戳.格式」，相框与拼图共用这一个前缀；留空则恢复默认前缀，斜杠等非法字符会自动忽略。</string>
     <string name="save_failed_custom">保存到自定义目录失败，请在设置中重新选择目录</string>
     <string name="dir_internal_storage">内部存储</string>
     <string name="dir_sd_card">存储卡</string>
