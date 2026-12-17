@@ -75,9 +75,10 @@ data class FrameUiState(
     val exportFormat: ExportFormat = ExportFormat.JPG,  // 导出图片格式规则（PNG/JPG）
     val exportFullRes: Boolean = false,       // 是否按原图分辨率导出（保存时全分辨率重新合成）
     val collagePhotos: List<CollagePhoto> = emptyList(),  // 拼图各槽位与其预览位图（槽位固定，序号即摆放位置）
-    val collageLayout: CollageLayout = CollageLayout.THREE,  // 拼图版式：1主2辅 或 四宫格
+    val collageLayout: CollageLayout = CollageLayout.THREE,  // 拼图版式：1主2辅 / 四宫格 / 九宫格
     val collageRatio: CollageRatio = CollageRatio.SQUARE,  // 拼图画幅比例
     val collagePlate: CollagePlate = CollagePlate.WHITE,   // 拼图底板与配套水印墨色
+    val collageGeometry: CollageGeometry = CollageGeometry(),  // 拼图版面：留白与格子圆角（与版式一样不持久化）
     val collageSelectedSlot: Int? = null,                  // 拼图当前选中的槽位
     val collageExifStamp: Int = 0,  // 主图 EXIF 重读完成的计数：EXIF 本身不在状态里，靠它触发拼图水印重绘
     val isLoading: Boolean = false,           // 是否正在加载/保存
@@ -750,7 +751,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(collageSelectedSlot = slot) }
     }
 
-    /** 逐帧更新某格的照片参数（缩放/平移），空格子忽略 */
+    /** 逐帧更新某格的照片参数（缩放/平移/旋转），空格子忽略 */
     private fun updateCollagePhoto(slot: Int, block: (CollagePhoto) -> CollagePhoto) {
         _uiState.update { state ->
             if (state.collagePhotos.none { it.slot == slot }) return@update state  // 格子已空
@@ -775,11 +776,18 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
      */
     fun panCollage(slot: Int, dxFrac: Float, dyFrac: Float, band: Float) {
         if (dxFrac == 0f && dyFrac == 0f) return  // 没有位移
-        val layout = _uiState.value.collageLayout  // 平移换算按当前版式的格子尺寸，四宫格与三格格子大小不同
-        updateCollagePhoto(slot) { it.pannedBy(dxFrac, dyFrac, layout, band) }
+        val current = _uiState.value  // 平移换算按当前版式与版面参数的格子尺寸，各版式格子大小不同
+        updateCollagePhoto(slot) {
+            it.pannedBy(dxFrac, dyFrac, current.collageLayout, band, current.collageGeometry)
+        }
     }
 
-    /** 还原某格的画面：缩放与位置回到居中铺满格子 */
+    /** 把某格的画面顺时针转 90 度：铺满格子的比例按旋转后重算，所以转完仍然是满格 */
+    fun rotateCollage(slot: Int) {
+        updateCollagePhoto(slot) { it.rotatedBy(90) }
+    }
+
+    /** 还原某格的画面：缩放、位置与旋转回到居中铺满格子 */
     fun resetCollageCrop(slot: Int) {
         updateCollagePhoto(slot) { it.resetCrop() }
     }
@@ -865,7 +873,30 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /**
-     * 切换拼图版式（1 主 2 辅 / 四宫格）
+     * 调整拼图留白：格子区随之外扩或内缩，格间缝按固定比例一起变化
+     * 只是版面参数改变，逐帧重绘预览就够，不涉及位图重解码
+     * @param margin 留白占该轴画幅长度的比例，夹在 0 与 COLLAGE_MARGIN_MAX 之间
+     */
+    fun onCollageMarginChanged(margin: Float) {
+        if (!margin.isFinite()) return  // 滑杆偶发的非数直接忽略
+        val next = margin.coerceIn(0f, COLLAGE_MARGIN_MAX)
+        if (_uiState.value.collageGeometry.margin == next) return  // 数值没变就不触发重绘
+        _uiState.update { it.copy(collageGeometry = it.collageGeometry.copy(margin = next)) }
+    }
+
+    /**
+     * 调整格子圆角：半径占格子短边的比例，0 为直角，0.5 在正方形格子上就是整圆
+     * @param corner 圆角比例，夹在 COLLAGE_CORNER_MIN 与 COLLAGE_CORNER_MAX 之间
+     */
+    fun onCollageCornerChanged(corner: Float) {
+        if (!corner.isFinite()) return  // 滑杆偶发的非数直接忽略
+        val next = corner.coerceIn(COLLAGE_CORNER_MIN, COLLAGE_CORNER_MAX)
+        if (_uiState.value.collageGeometry.corner == next) return  // 数值没变就不触发重绘
+        _uiState.update { it.copy(collageGeometry = it.collageGeometry.copy(corner = next)) }
+    }
+
+    /**
+     * 切换拼图版式（1 主 2 辅 / 四宫格 / 九宫格）
      * 格子变少时超出容量的槽位连同位图一起丢弃，0 号格（供水印 EXIF 的那格）永远保留
      */
     fun onCollageLayoutChanged(layout: CollageLayout) {
@@ -902,8 +933,9 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
             val wm = collageWatermark()
             val fresh = mutableListOf<Bitmap>()  // 本次新解码的导出位图，保存后统一回收
             val exportPhotos = withContext(Dispatchers.IO) {
+                val photoLongSide = collageExportPhotoLongSide(state.collageLayout)  // 按版式决定单张图的解码尺寸，九宫格不必按整幅尺寸解码
                 photos.map { photo ->
-                    val full = loadBitmapFromUri(app, photo.uri, COLLAGE_EXPORT_LONG_SIDE, capToTarget = true)
+                    val full = loadBitmapFromUri(app, photo.uri, photoLongSide, capToTarget = true)
                     if (full == null || full === photo.bitmap) photo else {  // 解码失败则沿用预览位图
                         fresh += full
                         photo.copy(bitmap = full)
@@ -911,7 +943,10 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
             val composed = withContext(Dispatchers.IO) {
-                createCollage(exportPhotos, state.collageLayout, state.collageRatio, state.collagePlate, wm)
+                createCollage(
+                    exportPhotos, state.collageLayout, state.collageRatio, state.collagePlate, wm,
+                    state.collageGeometry  // 版面参数与预览同源，导出的留白圆角才和屏幕上看到的一致
+                )
             }
             val ok = withContext(Dispatchers.IO) { saveComposedImage(app, composed, format, treeUri, state.fileNamePrefix) }
             // 回收导出临时位图与合成图：预览位图仍显示在界面上，不能在这里回收

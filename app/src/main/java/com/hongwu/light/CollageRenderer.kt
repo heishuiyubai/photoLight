@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -13,8 +14,8 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
-/** 拼图最多同时摆放的图片张数（四宫格档），也是多选相册一次能选的上限 */
-const val COLLAGE_MAX_PHOTOS = 4
+/** 拼图最多同时摆放的图片张数（九宫格档），也是多选相册一次能选的上限 */
+const val COLLAGE_MAX_PHOTOS = 9
 
 /** 拼图预览位的长边上限：固定槽位不需要逐帧重算，1024 足够清晰又省内存 */
 const val COLLAGE_PREVIEW_LONG_SIDE = 1024
@@ -22,11 +23,33 @@ const val COLLAGE_PREVIEW_LONG_SIDE = 1024
 /** 拼图导出画布的长边像素：2048 足够社交分享与常规打印，再大解码内存明显上升 */
 const val COLLAGE_EXPORT_LONG_SIDE = 2048
 
-/** 画布四周留白（相对画幅宽或高的比例） */
-private const val SLOT_MARGIN = 0.045f
+/**
+ * 按版式算导出时单张图的解码长边上限：格子占多小就不需要那么大的源图
+ * 九宫格每格只占画幅约三分之一，九张图仍按 2048 解码会同时占上百兆内存；
+ * 这里取"单格边长的 2 倍"留出放大余量，且不低于预览尺寸，四宫格与 1主2辅 的结果仍是 2048 不变
+ * @param layout 拼图版式
+ */
+fun collageExportPhotoLongSide(layout: CollageLayout): Int {
+    val cols = layout.gridCols.takeIf { it > 0 } ?: 1                    // 非等分版式的主图栏近乎整幅，按单列算
+    return max(COLLAGE_EXPORT_LONG_SIDE / cols * 2, COLLAGE_PREVIEW_LONG_SIDE)
+        .coerceAtMost(COLLAGE_EXPORT_LONG_SIDE)                          // 夹在预览尺寸与画布长边之间
+}
 
-/** 格子之间的间距 */
-private const val SLOT_GAP = 0.022f
+/** 默认画幅留白：格子区到画幅边的距离，按各自轴向的画幅长度取比例 */
+const val COLLAGE_MARGIN_DEFAULT = 0.045f
+
+/** 默认格子之间的间距 */
+const val COLLAGE_GAP_DEFAULT = 0.022f
+
+/** 边距的上界：再大格子就被挤得太小，拼图失去意义 */
+const val COLLAGE_MARGIN_MAX = 0.12f
+
+/** 圆角的下界与上界：0 为直角，0.5 在正方形格子上就是整圆，再大只会让相邻两边各画半圆 */
+const val COLLAGE_CORNER_MIN = 0f
+const val COLLAGE_CORNER_MAX = 0.5f
+
+/** 格间缝相对画幅留白的固定比值，调边距时两种空隙同比例变化，版面节奏不会走样 */
+private const val COLLAGE_GAP_TO_MARGIN = COLLAGE_GAP_DEFAULT / COLLAGE_MARGIN_DEFAULT
 
 /**
  * 水印带与照片之间的呼吸间距（占画幅短边的比例）
@@ -60,12 +83,14 @@ private const val PAN_LIMIT_MAX = 1.5f
 
 /**
  * 拼图版式：槽位数量与格子的摆法
- * THREE 是左侧一整条主图 + 右侧两张辅图；GRID 是等分的 2×2 四宫格
- * 两种版式的 0 号格都提供水印文本（读它的 EXIF）
+ * THREE 是左侧一整条主图 + 右侧两张辅图；GRID 是等分 2×2；NINE 是等分 3×3
+ * 等分版式只用 gridCols 描述列数（行数 = 格子数 ÷ 列数），0 表示不是等分网格
+ * 三种版式的 0 号格都提供水印文本（读它的 EXIF）
  */
-enum class CollageLayout(val label: String, val slotCount: Int) {
-    THREE("1主2辅", 3),    // 三格：0 主图、1 辅图上、2 辅图下
-    GRID("四宫格", 4)      // 四格：0 左上、1 右上、2 左下、3 右下
+enum class CollageLayout(val label: String, val slotCount: Int, val gridCols: Int = 0) {
+    THREE("1主2辅", 3),        // 三格：0 主图、1 辅图上、2 辅图下
+    GRID("四宫格", 4, 2),      // 四格：0 左上、1 右上、2 左下、3 右下
+    NINE("九宫格", 9, 3)       // 九格：按行优先编号，0 左上、8 右下
 }
 
 /** 拼图画幅比例：导出与预览都按长边像素换算 */
@@ -87,6 +112,20 @@ enum class CollagePlate(val label: String, val color: Int, val ink: Int, val sha
     SLATE("灰", Color.rgb(92, 99, 110), Color.argb(235, 255, 255, 255), Color.argb(90, 0, 0, 0))
 }
 
+/**
+ * 拼图版面参数：留白与圆角，全部用比例表达，预览与导出共用同一份数值
+ * 格间间距不单列，始终跟着边距同比缩放，所以一个"边距"就能把整张版面收紧或放松
+ * @param margin 画幅四周留白占该轴画幅长度的比例，0 表示照片顶到画幅边、缝也合上
+ * @param corner 格子圆角半径占格子短边的比例，0 为直角
+ */
+data class CollageGeometry(
+    val margin: Float = COLLAGE_MARGIN_DEFAULT,
+    val corner: Float = COLLAGE_CORNER_MIN
+) {
+    /** 格子之间的间距：与外留白保持固定比例 */
+    val gap: Float get() = margin * COLLAGE_GAP_TO_MARGIN
+}
+
 /** 归一化槽位矩形：四个值都是相对画幅宽高的比例，预览与导出共用同一份数值 */
 data class CollageSlotRect(val x: Float, val y: Float, val w: Float, val h: Float)
 
@@ -97,6 +136,7 @@ data class CollageSlotRect(val x: Float, val y: Float, val w: Float, val h: Floa
  * @param zoom 画面相对"刚好铺满格子"那档尺寸的倍数，1 为铺满，小于 1 四周开始露底板
  * @param panX 画面中心在格子宽度上的位置，0.5 居中，可拖到 0..1 之外直到整张图移出格子
  * @param panY 画面中心在格子高度上的位置，0.5 居中，可拖到 0..1 之外直到整张图移出格子
+ * @param rotation 画面自身顺时针旋转的角度，只取 0/90/180/270；旋转始终绕画面中心，铺满格子的比例会跟着重算
  */
 data class CollagePhoto(
     val slot: Int,
@@ -104,7 +144,8 @@ data class CollagePhoto(
     val bitmap: Bitmap,
     val zoom: Float = 1f,
     val panX: Float = 0.5f,
-    val panY: Float = 0.5f
+    val panY: Float = 0.5f,
+    val rotation: Int = 0
 ) {
     /** 捏合缩放：倍数连乘并夹在 [COLLAGE_MIN_ZOOM, COLLAGE_MAX_ZOOM]，缩放下界允许画面整体小于格子 */
     fun zoomedBy(factor: Float): CollagePhoto = copy(
@@ -117,9 +158,12 @@ data class CollagePhoto(
      * @param dyFrac 手指垂直位移占画幅高的比例（向下为正，画面同向移动）
      * @param layout 当前版式，决定格子的实际尺寸
      * @param band 当前水印带占画幅高的比例，决定格子的实际高度
+     * @param geometry 当前版面参数，边距变了格子尺寸就跟着变
      */
-    fun pannedBy(dxFrac: Float, dyFrac: Float, layout: CollageLayout, band: Float): CollagePhoto {
-        val rect = collageSlotRect(layout, slot, band)      // 该格的归一化矩形
+    fun pannedBy(
+        dxFrac: Float, dyFrac: Float, layout: CollageLayout, band: Float, geometry: CollageGeometry
+    ): CollagePhoto {
+        val rect = collageSlotRect(layout, slot, band, geometry)  // 该格的归一化矩形
         return copy(
             // 位移换算成占格子宽度的比例后直接累加到中心点，所以拖动速度与手指完全一致
             panX = (panX + dxFrac / rect.w).coerceIn(PAN_LIMIT_MIN, PAN_LIMIT_MAX),
@@ -127,8 +171,11 @@ data class CollagePhoto(
         )
     }
 
-    /** 还原该格的画面：回到居中铺满格子 */
-    fun resetCrop(): CollagePhoto = copy(zoom = 1f, panX = 0.5f, panY = 0.5f)
+    /** 顺时针旋转画面：每次累加并归一到 0/90/180/270，转满一圈回到原状 */
+    fun rotatedBy(deg: Int): CollagePhoto = copy(rotation = ((rotation + deg) % 360 + 360) % 360)
+
+    /** 还原该格的画面：回到居中铺满格子，旋转一并归零 */
+    fun resetCrop(): CollagePhoto = copy(zoom = 1f, panX = 0.5f, panY = 0.5f, rotation = 0)
 }
 
 /**
@@ -171,34 +218,39 @@ fun collageWatermarkBand(ratio: CollageRatio, watermark: CollageWatermark): Floa
 /**
  * 固定槽位布局：所有格子都由版式与水印带比例推出，位置完全确定
  * 全局只有这一处计算格子位置，所以照片、选中框、命中检测、导出必然完全重合
- * @param layout 版式（三格 / 四宫格）
- * @param slot 槽位序号：三格为 0 主图、1 辅图上、2 辅图下；四宫格按左上、右上、左下、右下排列
+ * @param layout 版式（三格 / 四宫格 / 九宫格）
+ * @param slot 槽位序号：三格为 0 主图、1 辅图上、2 辅图下；等分网格按行优先从左上开始编号
  * @param band 水印带占画幅高的比例（见 collageWatermarkBand）
+ * @param geometry 版面参数，决定外部留白与格间缝的大小
  */
-fun collageSlotRect(layout: CollageLayout, slot: Int, band: Float): CollageSlotRect {
-    val areaW = 1f - SLOT_MARGIN * 2f                          // 格子区总宽
-    val areaH = (1f - SLOT_MARGIN * 2f - band).coerceAtLeast(0.2f)  // 格子区总高（扣掉底部水印带，留最小可用高度）
-    if (layout == CollageLayout.GRID) {                        // 四宫格：横竖各两列，等分且只隔一道缝
-        val cellW = (areaW - SLOT_GAP) * 0.5f                  // 单格宽
-        val cellH = (areaH - SLOT_GAP) * 0.5f                  // 单格高
-        val col = slot % 2                                     // 列号：0 左、1 右
-        val row = slot / 2                                     // 行号：0 上、1 下
+fun collageSlotRect(layout: CollageLayout, slot: Int, band: Float, geometry: CollageGeometry): CollageSlotRect {
+    val margin = geometry.margin.coerceIn(0f, COLLAGE_MARGIN_MAX)  // 兜住越界的边距，防止格子顶出画幅
+    val gap = geometry.gap.coerceAtLeast(0f)                       // 兜住越界的间距
+    val areaW = 1f - margin * 2f                                   // 格子区总宽
+    val areaH = (1f - margin * 2f - band).coerceAtLeast(0.2f)      // 格子区总高（扣掉底部水印带，留最小可用高度）
+    val cols = layout.gridCols                                     // 等分网格的列数，0 表示非网格版式
+    if (cols > 0) {                                                // 四宫格 2×2、九宫格 3×3 都走这一条等分逻辑
+        val rows = layout.slotCount / cols                          // 行数由格子数与列数推出，保证整除
+        val cellW = (areaW - gap * (cols - 1)) / cols               // 单格宽（格子之间只有 cols-1 道缝）
+        val cellH = (areaH - gap * (rows - 1)) / rows               // 单格高（格子之间只有 rows-1 道缝）
+        val col = slot % cols                                       // 列号
+        val row = slot / cols                                       // 行号
         return CollageSlotRect(
-            SLOT_MARGIN + col * (cellW + SLOT_GAP),
-            SLOT_MARGIN + row * (cellH + SLOT_GAP),
+            margin + col * (cellW + gap),
+            margin + row * (cellH + gap),
             cellW,
             cellH
         )
     }
-    val mainW = (areaW - SLOT_GAP) * SLOT_MAIN_SHARE           // 主图栏宽
-    val auxW = areaW - SLOT_GAP - mainW                        // 辅图栏宽
-    val auxH = (areaH - SLOT_GAP) * 0.5f                       // 辅图单格高（两格加一个间距正好占满区高）
-    val auxX = SLOT_MARGIN + mainW + SLOT_GAP                  // 辅图栏左边界
+    val mainW = (areaW - gap) * SLOT_MAIN_SHARE                     // 主图栏宽
+    val auxW = areaW - gap - mainW                                  // 辅图栏宽
+    val auxH = (areaH - gap) * 0.5f                                 // 辅图单格高（两格加一个间距正好占满区高）
+    val auxX = margin + mainW + gap                                 // 辅图栏左边界
     return when (slot) {
-        0 -> CollageSlotRect(SLOT_MARGIN, SLOT_MARGIN, mainW, areaH)                    // 主图
-        1 -> CollageSlotRect(auxX, SLOT_MARGIN, auxW, auxH)                             // 辅图（上）
+        0 -> CollageSlotRect(margin, margin, mainW, areaH)                        // 主图
+        1 -> CollageSlotRect(auxX, margin, auxW, auxH)                            // 辅图（上）
         // 辅图（下）：高度与上格相同，底边才能和主图底边严格齐平（区域高 = auxH*2 + 中间间距）
-        else -> CollageSlotRect(auxX, SLOT_MARGIN + auxH + SLOT_GAP, auxW, auxH)
+        else -> CollageSlotRect(auxX, margin + auxH + gap, auxW, auxH)
     }
 }
 
@@ -207,16 +259,45 @@ fun CollageSlotRect.toPixelRect(W: Float, H: Float): RectF =
     RectF(x * W, y * H, (x + w) * W, (y + h) * H)  // 横纵各按自己的轴向缩放
 
 /**
- * 算出画面按自身比例刚好铺满格子时的绘制矩形（cover 基准）
+ * 算出某格用圆角绘制时的半径（画布像素）
+ * 半径按格子短边取比例：短边才是圆角能不能合上的瓶颈，超过半个短边弧就变成对边相接的胶囊形
+ * @param geometry 版面参数，corner 为 0 时半径就是 0（直角）
+ * @return 圆角半径，0 表示这格按直角画
+ */
+private fun collageCornerRadius(cell: RectF, geometry: CollageGeometry): Float =
+    geometry.corner.coerceIn(COLLAGE_CORNER_MIN, COLLAGE_CORNER_MAX) * min(cell.width(), cell.height())
+
+/**
+ * 生成"整格减去圆角格"的路径，也就是需要拿底板色补掉的四个角
+ * 不用 canvas.clipPath 裁圆角：软件画布的 clipPath 不做抗锯齿，导出图的圆弧会呈明显锯齿，
+ * 而补角是一次带抗锯齿的填充，预览（硬件画布）与导出（软件画布）的结果完全一致
+ * @return 四个角的填充区路径；半径不足时返回 null 表示不用补
+ */
+private fun roundCornerMask(cell: RectF, radius: Float): Path? {
+    if (radius <= 0f) return null                                 // 直角无需补角
+    val mask = Path().apply { addRect(cell, Path.Direction.CW) }  // 先取整格
+    val keep = Path().apply { addRoundRect(cell, radius, radius, Path.Direction.CW) }  // 照片要保留的圆角区
+    // 两路布尔相减后只剩四角，比手动拼四块扇形可靠；布尔运算失败时宁可不补角，
+    // 也不能留着整格路径把照片整个盖掉
+    if (!mask.op(keep, Path.Op.DIFFERENCE)) return null
+    return mask
+}
+
+/**
+ * 算出画面按自身比例刚好铺满格子时的绘制矩形（cover 基准，未旋转坐标系）
  * 宽图按等高取满格高、高图按等宽取满格宽，另一个方向必然溢出，溢出部分由格子的裁切区剪掉
+ * @param rotation 画面即将旋转的角度：转过 90/270 度后横竖互换，cover 要按互换后的边去比格子，转完才正好盖住格子
  * @return 铺满格子时的绘制矩形（画布像素，居中于格子）；位图或格子尺寸异常时返回 null
  */
-private fun coverDstRect(bmp: Bitmap, cell: RectF): RectF? {
+private fun coverDstRect(bmp: Bitmap, cell: RectF, rotation: Int): RectF? {
     if (bmp.isRecycled || bmp.width == 0 || bmp.height == 0) return null  // 已回收或空位图
     if (cell.width() <= 0f || cell.height() <= 0f) return null            // 零尺寸格子
-    val scale = max(cell.width() / bmp.width, cell.height() / bmp.height) // 两个方向都盖住格子的那档缩放
-    val dstW = bmp.width * scale                                          // 画面绘制宽
-    val dstH = bmp.height * scale                                         // 画面绘制高
+    val swapped = rotation % 180 != 0                                     // 90/270 度：画面的宽高在屏幕上互换
+    val coverW = if (swapped) bmp.height else bmp.width                   // 旋转后承担格子宽度的那条原图边
+    val coverH = if (swapped) bmp.width else bmp.height                   // 旋转后承担格子高度的那条原图边
+    val scale = max(cell.width() / coverW, cell.height() / coverH)        // 两个方向都盖住格子的那档缩放
+    val dstW = bmp.width * scale                                          // 画面绘制宽（未旋转坐标系）
+    val dstH = bmp.height * scale                                         // 画面绘制高（未旋转坐标系）
     return RectF(
         cell.centerX() - dstW / 2f, cell.centerY() - dstH / 2f,
         cell.centerX() + dstW / 2f, cell.centerY() + dstH / 2f
@@ -224,12 +305,13 @@ private fun coverDstRect(bmp: Bitmap, cell: RectF): RectF? {
 }
 
 /**
- * 按缩放与平移算出画面最终的绘制矩形与整图采样区
+ * 按缩放、平移与旋转算出画面最终的绘制矩形与整图采样区
  * zoom 只改画面大小（以画面中心为锚点），pan 只改中心位置，两者都不裁图，所以任何时候拖得动
+ * 矩形仍按未旋转的画面对算，旋转由绘制方绕画面中心补一次 canvas.rotate
  * @return 源矩形（整张位图）与目标矩形；尺寸异常时返回 null 表示这格不画
  */
 private fun collagePlacement(photo: CollagePhoto, cell: RectF): Pair<Rect, RectF>? {
-    val base = coverDstRect(photo.bitmap, cell) ?: return null            // 刚好铺满格子时的绘制矩形
+    val base = coverDstRect(photo.bitmap, cell, photo.rotation) ?: return null  // 算上旋转后刚好铺满格子的绘制矩形
     val zoom = photo.zoom.coerceIn(COLLAGE_MIN_ZOOM, COLLAGE_MAX_ZOOM)    // 兜住越界的倍数
     val dstW = base.width() * zoom                                        // 实际绘制宽
     val dstH = base.height() * zoom                                       // 实际绘制高
@@ -241,13 +323,15 @@ private fun collagePlacement(photo: CollagePhoto, cell: RectF): Pair<Rect, RectF
 }
 
 /**
- * 绘制拼图：底板铺色 → 各格画面按自身比例自由缩放平移（超出格子部分裁掉，拖出格子露出底板） → 选中格虚线框 → 底部水印
+ * 绘制拼图：底板铺色 → 各格画面按自身比例自由缩放平移旋转（超出格子部分裁掉，拖出格子露出底板）
+ * → 开了圆角就用底板色补掉四角 → 选中格虚线框 → 底部水印
  * 预览（Compose 原生画布）与导出（位图画布）共用，画布尺寸由调用方显式传入
  * @param W 画布宽度像素（预览传 DrawScope 宽度，导出传位图宽度）
  * @param H 画布高度像素
  * @param photos 槽位与位图的配对列表
- * @param layout 版式（三格 / 四宫格）
+ * @param layout 版式（三格 / 四宫格 / 九宫格）
  * @param plate 底板与墨色
+ * @param geometry 版面参数：留白决定格子大小与位置，圆角决定格子的裁切形状
  * @param selectedSlot 需要显示选中框的槽位，null 表示不画（导出时传 null）
  * @param selectionColor 选中框颜色
  * @param watermark 水印参数（文本行、文案格式、统一风格、导入字体）与色带比例 band
@@ -259,6 +343,7 @@ fun drawCollage(
     photos: List<CollagePhoto>,
     layout: CollageLayout,
     plate: CollagePlate,
+    geometry: CollageGeometry,
     selectedSlot: Int?,
     selectionColor: Int,
     watermark: CollageWatermark
@@ -268,6 +353,7 @@ fun drawCollage(
     val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)  // 照片画笔：双线性过滤防锯齿
     paint.color = plate.color                               // 底板颜色
     canvas.drawRect(0f, 0f, w, h, paint)                    // 铺底板
+    val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = plate.color }  // 补圆角用的画笔，颜色与底板一致
 
     val stroke = (w / 300f).coerceIn(2f, 9f)                // 选中框线宽随画幅等比变化，预览与导出粗细一致
     val inset = stroke / 2f                                 // 描边中心线内缩半个线宽，正好压在格子轮廓上
@@ -279,18 +365,21 @@ fun drawCollage(
 
     photos.forEach { photo ->
         // 格子矩形按量出的色带比例计算：文字少照片就大，文字多照片自动让位
-        val cell = collageSlotRect(layout, photo.slot, watermark.band).toPixelRect(w, h)  // 该槽位的像素矩形
+        val cell = collageSlotRect(layout, photo.slot, watermark.band, geometry).toPixelRect(w, h)  // 该槽位的像素矩形
         val placement = collagePlacement(photo, cell) ?: return@forEach  // 整图采样区 + 缩放平移后的绘制矩形
+        val radius = collageCornerRadius(cell, geometry)      // 该格的圆角半径，0 表示直角
         canvas.save()                                        // 画面允许拖出格子，绘制前必须先框住这一格
         canvas.clipRect(cell)                                // 溢出部分剪掉，绝不压到隔壁格子或水印带
+        // 旋转排在裁切之后：裁剪框始终跟着格子走，转动的只是格子里的画面
+        if (photo.rotation != 0) canvas.rotate(photo.rotation.toFloat(), placement.second.centerX(), placement.second.centerY())
         canvas.drawBitmap(photo.bitmap, placement.first, placement.second, paint)  // 按原图比例摆放
         canvas.restore()
+        roundCornerMask(cell, radius)?.let { canvas.drawPath(it, maskPaint) }  // 用底板色补掉四角，照片就成了圆角
         if (photo.slot == selectedSlot) {                         // 仅界面需要选中提示
             frame.color = selectionColor
-            canvas.drawRect(
-                cell.left + inset, cell.top + inset,
-                cell.right - inset, cell.bottom - inset, frame
-            )
+            val box = RectF(cell).apply { inset(inset, inset) }   // 内缩半个线宽，虚线正好压在格子轮廓上
+            val arc = (radius - inset).coerceAtLeast(0f)          // 虚线框跟着圆角，但不能缩成负的半径
+            if (arc > 0f) canvas.drawRoundRect(box, arc, arc, frame) else canvas.drawRect(box, frame)
         }
     }
 
@@ -305,14 +394,19 @@ fun drawCollage(
 
 /**
  * 命中检测：触点落在哪个格子里就选中哪一格
+ * 只按格子矩形判断，开了圆角时四角那一小条底板也算这格——比按圆角精确判定更好点，也不会出现点不动的死角
  * @param filledSlots 已放入图片的槽位序号列表
  * @param layout 当前版式，必须与绘制同源，否则命中区会偏
  * @param band 当前水印带比例，必须与绘制同源，否则命中区会偏
+ * @param geometry 当前版面参数，必须与绘制同源，否则命中区会偏
  * @return 槽位序号，点在留白或水印带上返回 null
  */
-fun hitTestCollage(px: Float, py: Float, W: Float, H: Float, filledSlots: List<Int>, layout: CollageLayout, band: Float): Int? {
+fun hitTestCollage(
+    px: Float, py: Float, W: Float, H: Float,
+    filledSlots: List<Int>, layout: CollageLayout, band: Float, geometry: CollageGeometry
+): Int? {
     filledSlots.forEach { slot ->                                       // 只遍历已放图的格子
-        val rect = collageSlotRect(layout, slot, band).toPixelRect(W, H)  // 该格子像素矩形
+        val rect = collageSlotRect(layout, slot, band, geometry).toPixelRect(W, H)  // 该格子像素矩形
         if (px >= rect.left && px <= rect.right && py >= rect.top && py <= rect.bottom) return slot
     }
     return null
@@ -321,6 +415,7 @@ fun hitTestCollage(px: Float, py: Float, W: Float, H: Float, filledSlots: List<I
 /**
  * 生成拼图导出图
  * @param ratio 画幅比例
+ * @param geometry 版面参数，与预览用同一份，导出图的留白和圆角才和屏幕上看到的一致
  * @param longSide 导出画布长边像素
  * @return 合成好的位图，调用方负责回收
  */
@@ -330,11 +425,12 @@ fun createCollage(
     ratio: CollageRatio,
     plate: CollagePlate,
     watermark: CollageWatermark,
+    geometry: CollageGeometry,
     longSide: Int = COLLAGE_EXPORT_LONG_SIDE
 ): Bitmap {
     val (W, H) = collageCanvasSize(ratio, longSide)                 // 导出画布尺寸
     val result = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888) // 底板为纯色，无需透明通道
     // selectedSlot 传 null：导出图不带选中框
-    drawCollage(Canvas(result), W, H, photos, layout, plate, null, 0, watermark)
+    drawCollage(Canvas(result), W, H, photos, layout, plate, geometry, null, 0, watermark)
     return result
 }

@@ -91,6 +91,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -373,23 +374,29 @@ private fun WatermarkStyleControls(
     }
 }
 
-/** 槽位显示名随版式变化：三格叫主图/辅图，四宫格按方位称呼 */
-private fun collageSlotLabelRes(layout: CollageLayout, slot: Int): Int = when (layout) {
-    CollageLayout.THREE -> when (slot) {
-        0 -> R.string.collage_slot_main
-        1 -> R.string.collage_slot_aux1
-        else -> R.string.collage_slot_aux2
-    }
-    CollageLayout.GRID -> when (slot) {
-        0 -> R.string.collage_slot_tl
-        1 -> R.string.collage_slot_tr
-        2 -> R.string.collage_slot_bl
-        else -> R.string.collage_slot_br
-    }
+/** 槽位显示名随版式变化：三格叫主图/辅图，四宫格按方位称呼，九宫格按行优先序号称呼 */
+@Composable
+private fun collageSlotLabel(layout: CollageLayout, slot: Int): String = when (layout) {
+    CollageLayout.THREE -> stringResource(
+        when (slot) {
+            0 -> R.string.collage_slot_main
+            1 -> R.string.collage_slot_aux1
+            else -> R.string.collage_slot_aux2
+        }
+    )
+    CollageLayout.GRID -> stringResource(
+        when (slot) {
+            0 -> R.string.collage_slot_tl
+            1 -> R.string.collage_slot_tr
+            2 -> R.string.collage_slot_bl
+            else -> R.string.collage_slot_br
+        }
+    )
+    CollageLayout.NINE -> stringResource(R.string.collage_slot_n, slot + 1)  // 第 1 ~ 第 9 格
 }
 
 /**
- * 拼图页内容：固定格子画布（1 主 2 辅 或 四宫格）+ 槽位切换 + 版式、画幅、底板与图片操作
+ * 拼图页内容：固定格子画布（1 主 2 辅 / 四宫格 / 九宫格）+ 槽位切换 + 版式、画幅、底板与图片操作
  * 格子位置只由 collageSlotRect 决定：照片、选中框、命中检测共用同一个矩形，所以不会错位
  */
 @Composable
@@ -401,8 +408,9 @@ private fun CollageContent(
     modifier: Modifier = Modifier
 ) {
     val photos = uiState.collagePhotos  // 各槽位与位图
-    val layout = uiState.collageLayout  // 当前版式（三格 / 四宫格）
+    val layout = uiState.collageLayout  // 当前版式（三格 / 四宫格 / 九宫格）
     val ratio = uiState.collageRatio    // 当前画幅比例
+    val geometry = uiState.collageGeometry  // 当前版面（留白与圆角），绘制、命中、平移都要共用这一份
     val filled = photos.map { it.slot } // 已放入图片的槽位
     val selectedSlot = uiState.collageSelectedSlot?.takeIf { it in filled }  // 选中槽位（失效当未选中）
     val selectionColor = MaterialTheme.colorScheme.primary.toArgb()  // 选中框颜色
@@ -427,7 +435,7 @@ private fun CollageContent(
             }
         }
 
-        // 版式选择：放在空态与编辑区之外，一张图都没有时也能先挑四宫格
+        // 版式选择：放在空态与编辑区之外，一张图都没有时也能先挑宫格数
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
@@ -469,7 +477,13 @@ private fun CollageContent(
                 verticalArrangement = Arrangement.Center
             ) {
                 Text(
-                    text = stringResource(if (layout == CollageLayout.GRID) R.string.collage_empty_hint_grid else R.string.collage_empty_hint),
+                    text = stringResource(
+                        when (layout) {  // 空态引导按版式提示需要几张图
+                            CollageLayout.GRID -> R.string.collage_empty_hint_grid
+                            CollageLayout.NINE -> R.string.collage_empty_hint_nine
+                            else -> R.string.collage_empty_hint
+                        }
+                    ),
                     textAlign = TextAlign.Center,
                     style = MaterialTheme.typography.bodyLarge
                 )
@@ -495,14 +509,14 @@ private fun CollageContent(
                         // 预览区不用圆角裁切：导出图是直角，裁角会让预览与保存结果不一致
                         .clip(RectangleShape)
                         .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RectangleShape)
-                        .pointerInput(filled, layout, wm.band) {
+                        .pointerInput(filled, layout, wm.band, geometry) {
                             // 一段式手势：按下即选中命中的格子，双指捏合缩放该格画面，拖动自由平移画面
                             // 格子位置固定不动，画面超出格子被剪掉、拖出格子露底板，所以不存在"框与照片错位"这类问题
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)   // 首个按下点
                                 val viewW = size.width.toFloat()                      // 画布像素宽（与绘制同源）
                                 val viewH = size.height.toFloat()                     // 画布像素高
-                                val slot = hitTestCollage(down.position.x, down.position.y, viewW, viewH, filled, layout, wm.band)  // 按在哪一格
+                                val slot = hitTestCollage(down.position.x, down.position.y, viewW, viewH, filled, layout, wm.band, geometry)  // 按在哪一格
                                 viewModel.onCollageSlotTapped(slot)                   // 按下即选中，点在留白则取消选中
                                 var prevDist = 0f                                     // 上一帧双指间距，0 表示还没基准
                                 var prevCentroid = down.position                      // 上一帧触点中心
@@ -545,7 +559,7 @@ private fun CollageContent(
                             drawCollage(
                                 composeCanvas.nativeCanvas,
                                 size.width.toInt(), size.height.toInt(),
-                                photos, layout, uiState.collagePlate,
+                                photos, layout, uiState.collagePlate, geometry,
                                 selectedSlot, selectionColor,
                                 wm
                             )
@@ -576,7 +590,7 @@ private fun CollageContent(
                             enabled = slot in filled,  // 空格子不可选
                             label = {
                                 Text(
-                                    text = stringResource(collageSlotLabelRes(layout, slot)),
+                                    text = collageSlotLabel(layout, slot),
                                     fontSize = 13.sp
                                 )
                             },
@@ -599,13 +613,20 @@ private fun CollageContent(
                     TextButton(onClick = onReplacePhoto, enabled = selectedSlot != null) {
                         Text(stringResource(R.string.collage_replace), fontSize = 14.sp)
                     }
+                    // 逐格旋转：每点一次当前格的画面顺时针转 90 度，其他格子不受影响
+                    TextButton(
+                        onClick = { selectedSlot?.let(viewModel::rotateCollage) },
+                        enabled = selectedSlot != null
+                    ) {
+                        Text(stringResource(R.string.collage_rotate), fontSize = 14.sp)
+                    }
                     TextButton(
                         onClick = { selectedSlot?.let(viewModel::onCollageSwapWithMain) },
                         enabled = selectedSlot != null && selectedSlot != 0  // 首格自己不用设为首格
                     ) {
-                        // 按钮文案跟着版式走：三格叫"设为主图"，四宫格叫"设为左上"
+                        // 按钮文案跟着版式走：三格叫"设为主图"，四宫格叫"设为左上"，九宫格叫"设为第 1 格"
                         Text(
-                            text = stringResource(R.string.collage_make_slot, stringResource(collageSlotLabelRes(layout, 0))),
+                            text = stringResource(R.string.collage_make_slot, collageSlotLabel(layout, 0)),
                             fontSize = 14.sp
                         )
                     }
@@ -700,6 +721,49 @@ private fun CollageConfigSheet(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 边距：一格滑杆同时管画幅留白与格间缝（两者按固定比例联动），拖到 0 就是照片互相贴死
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(stringResource(R.string.label_collage_margin), fontSize = 14.sp)
+                Spacer(modifier = Modifier.width(8.dp))
+                Slider(
+                    value = uiState.collageGeometry.margin,
+                    onValueChange = viewModel::onCollageMarginChanged,
+                    valueRange = 0f..COLLAGE_MARGIN_MAX,  // 0%~12% 画幅
+                    steps = (COLLAGE_MARGIN_MAX * 100).toInt(),  // 每档 1%，和右侧的整数百分比对齐
+                    modifier = Modifier.weight(1f)
+                )
+                Text("${(uiState.collageGeometry.margin * 100).roundToInt()}%", fontSize = 12.sp)
+            }
+
+            // 圆角：半径按格子短边取比例，所有格子共用同一个值，0 即回到直角
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(stringResource(R.string.label_collage_corner), fontSize = 14.sp)
+                Spacer(modifier = Modifier.width(8.dp))
+                Slider(
+                    value = uiState.collageGeometry.corner,
+                    onValueChange = viewModel::onCollageCornerChanged,
+                    valueRange = COLLAGE_CORNER_MIN..COLLAGE_CORNER_MAX,  // 0~50%（正方形格子即整圆）
+                    steps = 25,  // 每档 2%，小圆角也调得动
+                    modifier = Modifier.weight(1f)
+                )
+                Text("${(uiState.collageGeometry.corner * 100).roundToInt()}%", fontSize = 12.sp)
+            }
+
+            // 一句话说明两者的作用范围，免得用户以为边距只改外圈或圆角能单格设置
+            Text(
+                text = stringResource(R.string.collage_geometry_hint),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
             Spacer(modifier = Modifier.height(8.dp))
 
