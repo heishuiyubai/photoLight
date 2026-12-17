@@ -173,8 +173,8 @@ private const val DARK_AVG_SAMPLE_SIZE = 32
 /** 无框风格文字区底边距占画布短边的比例 */
 private const val OVERLAY_BOTTOM_PAD_RATIO = 0.055f
 
-/** 无框风格行间距占画布短边的比例 */
-private const val OVERLAY_LINE_GAP_RATIO = 0.016f
+/** 无框风格行间距占画布短边的比例（拼图的角锚水印沿用同一档行距） */
+internal const val OVERLAY_LINE_GAP_RATIO = 0.016f
 
 /** 无框风格单行版式字号占画布短边的比例 */
 private const val OVERLAY_TEXT_SINGLE_RATIO = 0.048f
@@ -597,7 +597,7 @@ private fun createOverlayFrame(source: Bitmap, watermarkLines: List<String>, rot
  * @param shadowColor 投影颜色，透明度为 0 时不加投影
  * @param watermark 用户可调的水印样式（字号倍数与墨色），墨色自定义时投影按所选色亮度自动取舍
  */
-private fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float, inkColor: Int, shadowColor: Int, watermark: WatermarkStyle = WatermarkStyle()): List<Paint> {
+internal fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float, inkColor: Int, shadowColor: Int, watermark: WatermarkStyle = WatermarkStyle()): List<Paint> {
     // 柔和基础字体：细体无衬线，导入字体存在时以导入字体为准
     val base = overlayBaseTypeface(customTypeface)
     // 统一风格时的共用字体（存在文案则套用其斜体/加粗）

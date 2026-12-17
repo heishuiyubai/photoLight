@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import android.net.Uri
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /** 拼图最多同时摆放的图片张数（九宫格档），也是多选相册一次能选的上限 */
@@ -69,6 +70,16 @@ private const val BAND_MAX = 0.42f
 /** 主图栏占格子区宽度的比例，剩下的给右侧两张辅图 */
 private const val SLOT_MAIN_SHARE = 0.64f
 
+/** 角锚水印距所在区域边的留白（占区域短边的比例） */
+private const val MARK_PAD_RATIO = 0.035f
+
+/**
+ * 压在照片上的水印默认墨色与投影
+ * 照片亮暗不可控，白字垫柔和暗投影是最稳的一档；底板色推出来的墨色只适用于纯色带
+ */
+private val MARK_INK = Color.argb(235, 255, 255, 255)
+private val MARK_SHADOW = Color.argb(110, 0, 0, 0)
+
 /** 单格画面的最大放大倍数：再大预览位图（长边 1024）会明显发虚 */
 const val COLLAGE_MAX_ZOOM = 4f
 
@@ -102,15 +113,133 @@ enum class CollageRatio(val label: String, val wRatio: Float, val hRatio: Float)
 }
 
 /**
- * 拼图底板：底色与配套的水印墨色
- * 浅色底用深色字且不投影，深色底用白字配柔和投影
+ * 水印锚点：贴在哪一处
+ * BAR 是画幅底部单独留一条纯色带、文字居中堆叠，只有整体水印能用它——
+ * 单格又窄又小，通栏排布对它没有意义。选四角时文字直接压在画面上，不再给格子让位
  */
-enum class CollagePlate(val label: String, val color: Int, val ink: Int, val shadow: Int) {
-    WHITE("白", Color.WHITE, Color.argb(210, 45, 45, 45), Color.TRANSPARENT),
-    CREAM("米", Color.rgb(243, 237, 228), Color.argb(210, 70, 58, 44), Color.TRANSPARENT),
-    INK("墨", Color.rgb(28, 30, 34), Color.argb(235, 255, 255, 255), Color.argb(90, 0, 0, 0)),
-    SLATE("灰", Color.rgb(92, 99, 110), Color.argb(235, 255, 255, 255), Color.argb(90, 0, 0, 0))
+enum class MarkPos(val label: String) {
+    BAR("信息栏"),            // 底部通栏色带（仅整体水印）
+    TOP_LEFT("左上"),          // 区域左上角
+    TOP_RIGHT("右上"),         // 区域右上角
+    BOTTOM_LEFT("左下"),       // 区域左下角
+    BOTTOM_RIGHT("右下")       // 区域右下角
 }
+
+/** 整体水印可选的锚点：信息栏 + 画幅四角 */
+val COLLAGE_MARK_POSITIONS: List<MarkPos> = MarkPos.entries.toList()
+
+/** 单图水印可选的锚点：格子四角（信息栏对它无意义，剔除） */
+val COLLAGE_PHOTO_MARK_POSITIONS: List<MarkPos> = MarkPos.entries.filter { it != MarkPos.BAR }
+
+/** sRGB 单通道去伽马后的线性值（WCAG 相对亮度的算法） */
+private fun srgbLinear(channel: Int): Float {
+    val c = channel / 255f                                          // 归一化到 0..1
+    return if (c <= 0.03928f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)  // 暗部线性段，其余走 2.4 次幂
+}
+
+/** 颜色的 sRGB 相对亮度，0 纯黑、1 纯白 */
+private fun relLuminance(color: Int): Float =
+    0.2126f * srgbLinear(Color.red(color)) +
+        0.7152f * srgbLinear(Color.green(color)) +
+        0.0722f * srgbLinear(Color.blue(color))
+
+/** 两个颜色的 WCAG 对比度，1 为完全同色 */
+private fun contrastRatio(a: Int, b: Int): Float {
+    val la = relLuminance(a)                                        // 前色亮度
+    val lb = relLuminance(b)                                        // 后色亮度
+    val hi = max(la, lb)                                            // 亮的一档放分子
+    val lo = min(la, lb)                                            // 暗的一档放分母
+    return (hi + 0.05f) / (lo + 0.05f)
+}
+
+/** 半透明墨色实际压在底板上呈现的颜色：文字 alpha 不是 1，直接拿原色比对比度会算高 */
+private fun blendOverInk(ink: Int, plate: Int): Int {
+    val a = Color.alpha(ink) / 255f                                 // 墨色的覆盖率
+    val rest = 1f - a                                               // 底板透出来的比例
+    return Color.rgb(
+        (Color.red(ink) * a + Color.red(plate) * rest).roundToInt(),
+        (Color.green(ink) * a + Color.green(plate) * rest).roundToInt(),
+        (Color.blue(ink) * a + Color.blue(plate) * rest).roundToInt()
+    )
+}
+
+/**
+ * 拼图底板：一个底色，外加由它推出来的水印默认墨色与投影
+ * 颜色可以取自色板也可以自定义，配套字色不再逐档手工配：把深墨与白墨各自实际压色后的
+ * 对比度算一遍，取更清楚的那档。用固定亮度线在黄绿一类的中间色上会选错（白字压中黄只剩 1.6:1），
+ * 按对比度择优则保证水印永远读得出；投影只在选了白字时给，浅底加暗投影会把画面压脏
+ * @param label 档位名，色板之外的自定义色统一记作"自定义"
+ * @param color 底板颜色（不透明 ARGB）
+ */
+data class CollagePlate(val label: String, val color: Int) {
+    /** 这一档走深墨还是白墨：谁和底板的对比度高就选谁 */
+    private val useDarkInk: Boolean
+        get() = contrastRatio(blendOverInk(DARK_INK, color), color) >=
+            contrastRatio(blendOverInk(WHITE_INK, color), color)
+
+    /** 默认水印墨色；用户在设置里指定过墨色时由 WatermarkStyle.inkOr 覆盖掉这一档 */
+    val ink: Int get() = if (useDarkInk) DARK_INK else WHITE_INK
+
+    /** 默认投影色：深墨不投影，白字垫一点柔和暗投影托住 */
+    val shadow: Int get() = if (useDarkInk) Color.TRANSPARENT else DARK_SHADOW
+
+    companion object {
+        /** 浅底用的深墨与深底用的白字，沿用原先手工调好的两档数值 */
+        private val DARK_INK = Color.argb(210, 45, 45, 45)
+        private val WHITE_INK = Color.argb(235, 255, 255, 255)
+
+        /** 白字的柔和投影 */
+        private val DARK_SHADOW = Color.argb(90, 0, 0, 0)
+
+        /** 默认底板：纯白，与相框页白框的观感一致 */
+        val DEFAULT = CollagePlate("白", Color.WHITE)
+    }
+}
+
+/**
+ * 拼图底板色板：前段中性色、中段浅色系（胶片感）、后段深色系与少量彩色点缀
+ * 每档只给色值，水印墨色与投影由它和两档候选墨色的对比度自动择优（见 CollagePlate.ink），加一档不必再配一套字色
+ */
+val COLLAGE_PLATE_PALETTE: List<CollagePlate> = listOf(
+    CollagePlate("白", Color.rgb(255, 255, 255)),      // 中性：纯白
+    CollagePlate("浅灰", Color.rgb(228, 228, 226)),     // 中性：偏亮的灰
+    CollagePlate("暖灰", Color.rgb(185, 175, 162)),     // 中性：带暖的灰褐
+    CollagePlate("石墨", Color.rgb(58, 63, 69)),        // 中性：深蓝灰
+    CollagePlate("墨", Color.rgb(28, 30, 34)),          // 中性：近黑（原「墨」档）
+    CollagePlate("米", Color.rgb(243, 237, 228)),       // 浅色：暖米（原「米」档）
+    CollagePlate("杏", Color.rgb(247, 227, 203)),       // 浅色：偏橙的奶油
+    CollagePlate("蜜", Color.rgb(235, 217, 167)),       // 浅色：淡黄
+    CollagePlate("粉", Color.rgb(244, 217, 220)),       // 浅色：淡玫瑰
+    CollagePlate("雾蓝", Color.rgb(220, 230, 238)),     // 浅色：冷调淡蓝
+    CollagePlate("豆青", Color.rgb(223, 232, 220)),     // 浅色：冷调淡绿
+    CollagePlate("蓝灰", Color.rgb(110, 123, 139)),     // 深色：灰蓝（原「灰」档更偏冷的一版）
+    CollagePlate("青", Color.rgb(60, 122, 126)),        // 彩色：低饱和青
+    CollagePlate("墨绿", Color.rgb(47, 76, 64)),        // 彩色：深沉绿
+    CollagePlate("藏蓝", Color.rgb(34, 52, 91)),        // 彩色：深蓝
+    CollagePlate("紫", Color.rgb(91, 75, 117)),         // 彩色：灰紫
+    CollagePlate("酒红", Color.rgb(110, 43, 52)),       // 彩色：暗红
+    CollagePlate("砖橙", Color.rgb(193, 102, 59)),      // 彩色：陶土橙
+    CollagePlate("芥黄", Color.rgb(201, 162, 39)),      // 彩色：中调黄，白字压不住所以自动走深墨
+    CollagePlate("黑", Color.rgb(14, 15, 17))           // 中性：最深档
+)
+
+/** 色板之外由 HSV 滑杆调出来的底板色都记作这一档 */
+const val COLLAGE_PLATE_CUSTOM_LABEL = "自定义"
+
+/**
+ * 由 HSV 三通道合成不透明的底板色
+ * @param hue 色相 0~360
+ * @param sat 饱和度 0~1
+ * @param value 明度 0~1
+ */
+fun collagePlateColor(hue: Float, sat: Float, value: Float): Int = Color.HSVToColor(
+    // 色相由滑杆区间保证，饱和与明度再兜一次，避免异常值让 HSVToColor 抛错
+    floatArrayOf(hue, sat.coerceIn(0f, 1f), value.coerceIn(0f, 1f))
+)
+
+/** 拆出一个颜色的 HSV 三分量，供三个滑杆显示当前位置 */
+fun collageColorToHsv(color: Int): FloatArray =
+    FloatArray(3).also { Color.colorToHSV(color, it) }  // 返回 [色相, 饱和度, 明度]
 
 /**
  * 拼图版面参数：留白与圆角，全部用比例表达，预览与导出共用同一份数值
@@ -137,6 +266,8 @@ data class CollageSlotRect(val x: Float, val y: Float, val w: Float, val h: Floa
  * @param panX 画面中心在格子宽度上的位置，0.5 居中，可拖到 0..1 之外直到整张图移出格子
  * @param panY 画面中心在格子高度上的位置，0.5 居中，可拖到 0..1 之外直到整张图移出格子
  * @param rotation 画面自身顺时针旋转的角度，只取 0/90/180/270；旋转始终绕画面中心，铺满格子的比例会跟着重算
+ * @param info 这张图自己的 EXIF，供单图水印按格取文案（与整体水印只用主图 EXIF 互不干扰）
+ * @param markText 该格水印文本的覆写内容：null 用自动 EXIF 行，空串表示这格不印，其余值为要印的单行文本
  */
 data class CollagePhoto(
     val slot: Int,
@@ -145,7 +276,9 @@ data class CollagePhoto(
     val zoom: Float = 1f,
     val panX: Float = 0.5f,
     val panY: Float = 0.5f,
-    val rotation: Int = 0
+    val rotation: Int = 0,
+    val info: ShotInfo = ShotInfo(),
+    val markText: String? = null
 ) {
     /** 捏合缩放：倍数连乘并夹在 [COLLAGE_MIN_ZOOM, COLLAGE_MAX_ZOOM]，缩放下界允许画面整体小于格子 */
     fun zoomedBy(factor: Float): CollagePhoto = copy(
@@ -179,9 +312,26 @@ data class CollagePhoto(
 }
 
 /**
- * 拼图绘制水印所需的全套参数：文本行、文案行、是否统一风格、已导入字体
- * @param band 底部水印带占画幅高的比例，由实际文字量出来，格子区高度随它伸缩
- * @param style 用户可调的水印样式（字号倍数与墨色）；墨色为 null 时用底板配套墨色
+ * 某一格自己的水印内容
+ * @param lines 自动行（该格 EXIF 拼出来的）或用户覆写的单行；空列表表示这格不印
+ * @param caption 该格的日期文案行（含字体格式），覆写文本时为 null
+ */
+data class PhotoMark(
+    val lines: List<String> = emptyList(),
+    val caption: CaptionLine? = null
+)
+
+/**
+ * 拼图绘制水印所需的全套参数：两层水印各一份样式，叠在同一张画布上
+ * 整体水印走 lines/caption/style/position（默认底部信息栏，也可选画幅四角）；
+ * 单图水印走 photoMarks/photoStyle/photoPosition，按槽位取用，开关关掉就整层不画
+ * @param band 底部水印带占画幅高的比例，由实际文字量出来，格子区高度随它伸缩；角锚水印为 0
+ * @param style 整体水印的可调样式（字号倍数与墨色）；墨色为 null 时用底板配套墨色
+ * @param position 整体水印的锚点
+ * @param photoEnabled 单图水印层的总开关
+ * @param photoPosition 单图水印在所有格子里统一贴哪一角
+ * @param photoStyle 单图水印的可调样式，与整体水印各调各的
+ * @param photoMarks 槽位序号到该格水印内容的映射
  */
 data class CollageWatermark(
     val lines: List<String>,
@@ -189,7 +339,12 @@ data class CollageWatermark(
     val unify: Boolean,
     val typeface: Typeface?,
     val band: Float = 0f,
-    val style: WatermarkStyle = WatermarkStyle()
+    val style: WatermarkStyle = WatermarkStyle(),
+    val position: MarkPos = MarkPos.BAR,
+    val photoEnabled: Boolean = false,
+    val photoPosition: MarkPos = MarkPos.BOTTOM_LEFT,
+    val photoStyle: WatermarkStyle = WatermarkStyle(),
+    val photoMarks: Map<Int, PhotoMark> = emptyMap()
 )
 
 /** 按画幅比例换算画布尺寸：长边固定，短边按比例取整 */
@@ -207,6 +362,8 @@ fun collageCanvasSize(ratio: CollageRatio, longSide: Int): Pair<Int, Int> =
  * @param watermark 已经准备好的水印参数（文本行、文案格式、统一风格、导入字体）
  */
 fun collageWatermarkBand(ratio: CollageRatio, watermark: CollageWatermark): Float {
+    // 角锚水印直接压在画面上，不给格子让位，所以根本不切色带
+    if (watermark.position != MarkPos.BAR) return 0f
     val (W, H) = collageCanvasSize(ratio, COLLAGE_EXPORT_LONG_SIDE)   // 以导出尺寸为量取基准
     val shortSide = min(W.toFloat(), H.toFloat())                     // 水印字号按短边换算
     val used = measureStackedWatermarkHeight(H, watermark.lines, watermark.caption, watermark.unify, watermark.typeface, shortSide, watermark.style)
@@ -291,6 +448,68 @@ private fun roundCornerMask(cell: RectF, radius: Float, bleed: Float): Path? {
 }
 
 /**
+ * 把过长的水印行整块等比缩小到刚好放得下
+ * 单格可能很小而参数行很长，不缩就会被格子的裁切区切掉尾字；这里只动字号，行距与锚点留白保持原样
+ * @param maxWidth 可用的绘制宽度（区域宽扣掉两侧留白）
+ */
+private fun shrinkMarkToFit(paints: List<Paint>, lines: List<String>, maxWidth: Float) {
+    if (paints.isEmpty() || maxWidth <= 0f) return                                        // 无行或区域过窄，无需适配
+    val over = paints.zip(lines).maxOf { (paint, line) -> paint.measureText(line) / maxWidth }  // 最宽一行超出的倍数
+    if (over <= 1f) return                                                                // 本来就放得下，保持原字号
+    paints.forEach { it.textSize = it.textSize / over }                                   // 各行同档缩小，行之间的层次不变
+}
+
+/**
+ * 在给定区域内按角锚排布绘制水印文字：贴住选中的那一角，另两边留出边距
+ * 行的字号、字体、字距、透明度与投影都来自相框那套 stackedWatermarkPaints（基准换成所在区域的短边），
+ * 所以单格水印、整体角标与相框成图的字形风格完全同源，区别只在水平对齐方向和堆叠方向
+ * 底角自下向上堆（与底部信息栏同向），顶角自上向下堆
+ * @param box 可绘制区域（画布像素）
+ * @param pos 锚定角，BAR 不走这里
+ * @param inkColor 文字默认颜色，用户在样式里自选过墨色时由 WatermarkStyle 覆盖
+ * @param shadowColor 默认投影颜色，透明度为 0 时不投影
+ * @param style 该层自己的可调样式（字号倍数与墨色）
+ */
+private fun drawMarkAtCorner(
+    canvas: Canvas, box: RectF, pos: MarkPos, lines: List<String>, caption: CaptionLine?,
+    unify: Boolean, typeface: Typeface?, inkColor: Int, shadowColor: Int, style: WatermarkStyle
+) {
+    if (lines.isEmpty()) return                                 // 没有文字就不画
+    val shortSide = min(box.width(), box.height())              // 字号与留白的基准：所在区域短边
+    val pad = shortSide * MARK_PAD_RATIO                        // 距区域边的留白
+    val paints = stackedWatermarkPaints(lines, caption, unify, typeface, shortSide, inkColor, shadowColor, style)
+    val fromLeft = pos == MarkPos.TOP_LEFT || pos == MarkPos.BOTTOM_LEFT  // 左角从左边起排，右角右对齐
+    val downward = pos == MarkPos.TOP_LEFT || pos == MarkPos.TOP_RIGHT    // 顶角向下排，底角向上排
+    paints.forEach { it.textAlign = if (fromLeft) Paint.Align.LEFT else Paint.Align.RIGHT }
+    shrinkMarkToFit(paints, lines, box.width() - pad * 2f)      // 先适配宽度，后面的度量都按缩后的字号算
+    val lineGap = shortSide * OVERLAY_LINE_GAP_RATIO            // 行间距（与底部信息栏同源）
+    val anchorX = if (fromLeft) box.left + pad else box.right - pad  // 文字的水平锚点
+    // letterSpacing 会在末字符后多算一份间距：左对齐那份落在右边不影响，右对齐要向右补回来才正好贴住右边
+    fun markX(paint: Paint): Float = if (fromLeft) anchorX else anchorX + paint.letterSpacing * paint.textSize
+
+    if (downward) {                                             // 顶角：首行贴住上边距，其余行依次下移
+        var nextTop = box.top + pad                             // 下一行的顶边位置
+        paints.forEachIndexed { i, paint ->
+            if (lines[i].isEmpty()) return@forEachIndexed       // 空行与底角排版同样跳过
+            val fm = paint.fontMetrics                          // 缩字号后的字体度量
+            val baseline = nextTop - fm.ascent                  // 让行顶对齐到 nextTop 的基线
+            canvas.drawText(lines[i], markX(paint), baseline, paint)
+            nextTop = baseline + fm.descent + lineGap           // 下一行从本行底边加行距开始
+        }
+    } else {                                                    // 底角：末行贴住下边距，其余行依次上移（与信息栏同向）
+        var nextBottom = box.bottom - pad                       // 下一行的底边位置
+        for (i in paints.indices.reversed()) {
+            val paint = paints[i]
+            if (lines[i].isEmpty()) continue                    // 空行只占位不绘制
+            val fm = paint.fontMetrics
+            val baseline = nextBottom - fm.descent              // 让行底对齐到 nextBottom 的基线
+            canvas.drawText(lines[i], markX(paint), baseline, paint)
+            nextBottom = baseline + fm.ascent - lineGap         // 上一行从本行顶边减行距开始
+        }
+    }
+}
+
+/**
  * 算出画面按自身比例刚好铺满格子时的绘制矩形（cover 基准，未旋转坐标系）
  * 宽图按等高取满格高、高图按等宽取满格宽，另一个方向必然溢出，溢出部分由格子的裁切区剪掉
  * @param rotation 画面即将旋转的角度：转过 90/270 度后横竖互换，cover 要按互换后的边去比格子，转完才正好盖住格子
@@ -331,7 +550,8 @@ private fun collagePlacement(photo: CollagePhoto, cell: RectF): Pair<Rect, RectF
 
 /**
  * 绘制拼图：底板铺色 → 各格画面按自身比例自由缩放平移旋转（超出格子部分裁掉，拖出格子露出底板）
- * → 开了圆角就用底板色补掉四角 → 选中格虚线框 → 底部水印
+ * → 开了圆角就用底板色补掉四角 → 该格自己的角锚水印 → 选中格虚线框 → 整体水印（信息栏或画幅四角）
+ * 两层水印各自独立开关、各自一套字号与墨色，可同时开启叠在同一张画布上
  * 预览（Compose 原生画布）与导出（位图画布）共用，画布尺寸由调用方显式传入
  * @param W 画布宽度像素（预览传 DrawScope 宽度，导出传位图宽度）
  * @param H 画布高度像素
@@ -341,7 +561,7 @@ private fun collagePlacement(photo: CollagePhoto, cell: RectF): Pair<Rect, RectF
  * @param geometry 版面参数：留白决定格子大小与位置，圆角决定格子的裁切形状
  * @param selectedSlot 需要显示选中框的槽位，null 表示不画（导出时传 null）
  * @param selectionColor 选中框颜色
- * @param watermark 水印参数（文本行、文案格式、统一风格、导入字体）与色带比例 band
+ * @param watermark 两层水印的全部参数（文本、样式、锚点、逐格内容）与色带比例 band
  */
 fun drawCollage(
     canvas: Canvas,
@@ -390,6 +610,19 @@ fun drawCollage(
             canvas.drawPath(mask, maskPaint)
             canvas.restore()
         }
+        if (watermark.photoEnabled) {
+            // 单图水印排在补角之后：仍裁在格子内，圆角开的四角不会把文字切出一半
+            val mark = watermark.photoMarks[photo.slot]
+            if (mark != null && mark.lines.isNotEmpty()) {
+                canvas.save()
+                canvas.clipRect(cell)                            // 单格水印绝不压到邻格
+                drawMarkAtCorner(
+                    canvas, cell, watermark.photoPosition, mark.lines, mark.caption,
+                    watermark.unify, watermark.typeface, MARK_INK, MARK_SHADOW, watermark.photoStyle
+                )
+                canvas.restore()
+            }
+        }
         if (photo.slot == selectedSlot) {                         // 仅界面需要选中提示
             frame.color = selectionColor
             val box = RectF(cell).apply { inset(inset, inset) }   // 内缩半个线宽，虚线正好压在格子轮廓上
@@ -398,12 +631,21 @@ fun drawCollage(
         }
     }
 
-    // 水印落在底部色带里，不压照片
+    // 整体水印：信息栏落在底部色带里不压照片，四角则直接压在画面上（此时 band 为 0，格子占满画幅）
     if (watermark.lines.isNotEmpty()) {
-        drawStackedWatermark(
-            canvas, W, H, watermark.lines, watermark.caption,
-            watermark.unify, watermark.typeface, inkColor = plate.ink, shadowColor = plate.shadow, watermark = watermark.style
-        )
+        if (watermark.position == MarkPos.BAR) {
+            drawStackedWatermark(
+                canvas, W, H, watermark.lines, watermark.caption,
+                watermark.unify, watermark.typeface, inkColor = plate.ink, shadowColor = plate.shadow, watermark = watermark.style
+            )
+        } else {
+            // 角上的整体水印叠在照片而非纯色底板上，所以默认墨色跟单图一样走白字垫投影，
+            // 不再用底板推出来的对比色——那档颜色是按纯色带选的，压在画面上可能两头不讨好
+            drawMarkAtCorner(
+                canvas, RectF(0f, 0f, w, h), watermark.position, watermark.lines, watermark.caption,
+                watermark.unify, watermark.typeface, MARK_INK, MARK_SHADOW, watermark.style
+            )
+        }
     }
 }
 

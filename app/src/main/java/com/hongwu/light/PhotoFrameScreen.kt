@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -459,6 +461,15 @@ private fun CollageContent(
                 shape = RoundedCornerShape(50),
                 modifier = Modifier.padding(end = 6.dp)
             ) {
+                // 小色点示出当前底板颜色：色板档位多到二十档，只写色名不够直观
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(Color(uiState.collagePlate.color))
+                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
                 Text(
                     text = stringResource(R.string.collage_open_config, ratio.label, uiState.collagePlate.label),
                     fontSize = 13.sp
@@ -661,7 +672,7 @@ private fun CollageContent(
  * 拼图配置抽屉：画幅比例、底板颜色、自定义水印与手势说明
  * 这些是低频项，收进抽屉后主视图只剩预览大图与格子操作，图才能放到最大
  */
-@OptIn(ExperimentalMaterial3Api::class)  // ModalBottomSheet 在当前 material3 版本仍标为实验性
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)  // ModalBottomSheet 与 FlowRow 在当前版本仍是实验性 API
 @Composable
 private fun CollageConfigSheet(
     uiState: FrameUiState,
@@ -670,6 +681,8 @@ private fun CollageConfigSheet(
 ) {
     // 默认停在半展开，往上拖还能占满整屏；改配置时预览仍露在上半屏
     val sheetState = rememberModalBottomSheetState()
+    // 底板色板的展开态：折叠只留一行色块，展开才给全部档位和 HSV 滑杆
+    var plateExpanded by rememberSaveable { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             modifier = Modifier
@@ -705,21 +718,85 @@ private fun CollageConfigSheet(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // 底板颜色选择（同时决定水印的默认墨色）
+            // 底板调色板：默认折叠成一行色块，展开才铺满全部档位与自定义取色
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.horizontalScroll(rememberScrollState())
+                modifier = Modifier.fillMaxWidth()
             ) {
                 Text(stringResource(R.string.label_collage_plate), fontSize = 14.sp)
                 Spacer(modifier = Modifier.width(8.dp))
-                CollagePlate.entries.forEach { item ->
-                    FilterChip(
-                        selected = item == uiState.collagePlate,
-                        onClick = { viewModel.onCollagePlateChanged(item) },
-                        label = { Text(item.label, fontSize = 13.sp) },
-                        modifier = Modifier.padding(end = 6.dp)
+                // 当前底色圆点：折叠看不到全部色块时，也能知道现在用的是哪一档
+                Box(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(Color(uiState.collagePlate.color))
+                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(uiState.collagePlate.label, fontSize = 13.sp)
+                Spacer(modifier = Modifier.weight(1f))
+                TextButton(onClick = { plateExpanded = !plateExpanded }) {
+                    Text(
+                        text = stringResource(
+                            if (plateExpanded) R.string.collage_plate_collapse else R.string.collage_plate_expand
+                        ),
+                        fontSize = 13.sp
                     )
                 }
+            }
+
+            // 色块区：按抽屉实际宽度算一行排得下几个，折叠时正好只占这一行
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val swatch = 30.dp                                  // 单个色块边长
+                val gap = 10.dp                                     // 色块之间的间隔
+                val perRow = (((maxWidth + gap) / (swatch + gap))).toInt().coerceAtLeast(4)  // 一行可容纳的档数
+                val visible = if (plateExpanded) {
+                    COLLAGE_PLATE_PALETTE                            // 展开：全部档位
+                } else {
+                    COLLAGE_PLATE_PALETTE.take(perRow)               // 折叠：只留第一行
+                }
+                FlowRow(
+                    maxItemsInEachRow = if (plateExpanded) Int.MAX_VALUE else perRow,
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                    verticalArrangement = Arrangement.spacedBy(gap)
+                ) {
+                    visible.forEach { item ->
+                        PlateSwatch(
+                            color = item.color,
+                            selected = item == uiState.collagePlate,
+                            label = item.label,
+                            onClick = { viewModel.onCollagePlateChanged(item) }
+                        )
+                    }
+                }
+            }
+
+            if (plateExpanded) {
+                Spacer(modifier = Modifier.height(8.dp))
+                // 自定义取色：滑杆位置由当前色反推，先在色板点一档再拖也能接得上
+                val hsv = collageColorToHsv(uiState.collagePlate.color)
+                PlateColorSlider(
+                    labelRes = R.string.label_collage_hue,
+                    value = hsv[0],
+                    valueRange = 0f..360f,
+                    valueText = "${hsv[0].roundToInt()}°",
+                    onValueChange = { viewModel.onCollagePlateColorChanged(collagePlateColor(it, hsv[1], hsv[2])) }
+                )
+                PlateColorSlider(
+                    labelRes = R.string.label_collage_sat,
+                    value = hsv[1],
+                    valueRange = 0f..1f,
+                    valueText = "${(hsv[1] * 100).roundToInt()}%",
+                    onValueChange = { viewModel.onCollagePlateColorChanged(collagePlateColor(hsv[0], it, hsv[2])) }
+                )
+                PlateColorSlider(
+                    labelRes = R.string.label_collage_value,
+                    value = hsv[2],
+                    valueRange = 0f..1f,
+                    valueText = "${(hsv[2] * 100).roundToInt()}%",
+                    onValueChange = { viewModel.onCollagePlateColorChanged(collagePlateColor(hsv[0], hsv[1], it)) }
+                )
             }
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -767,7 +844,127 @@ private fun CollageConfigSheet(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // 自定义水印输入：与相框页共用同一条设置，留空则按主图 EXIF 生成水印行
+            // 整体水印锚点：底部信息栏或画幅四角，与单图水印各自独立
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                Text(stringResource(R.string.label_collage_mark_pos), fontSize = 14.sp)
+                Spacer(modifier = Modifier.width(8.dp))
+                COLLAGE_MARK_POSITIONS.forEach { pos ->
+                    FilterChip(
+                        selected = pos == uiState.collageMarkPosition,
+                        onClick = { viewModel.onCollageMarkPositionChanged(pos) },
+                        label = { Text(pos.label, fontSize = 13.sp) },
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                }
+            }
+            Text(
+                text = stringResource(R.string.collage_mark_pos_hint),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 单图水印总开关：关掉即每格都不印自己的水印，只留整体层
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(stringResource(R.string.label_collage_photo_mark), fontSize = 14.sp)
+                Spacer(modifier = Modifier.weight(1f))
+                Switch(
+                    checked = uiState.collagePhotoMarkEnabled,
+                    onCheckedChange = viewModel::onCollagePhotoMarkEnabledChanged
+                )
+            }
+
+            if (uiState.collagePhotoMarkEnabled) {
+                // 单图位置：所有格子统一贴同一角，逐格选角在此场景没必要
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    Text(stringResource(R.string.label_collage_photo_mark_pos), fontSize = 14.sp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    COLLAGE_PHOTO_MARK_POSITIONS.forEach { pos ->
+                        FilterChip(
+                            selected = pos == uiState.collagePhotoMarkPosition,
+                            onClick = { viewModel.onCollagePhotoMarkPositionChanged(pos) },
+                            label = { Text(pos.label, fontSize = 13.sp) },
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                    }
+                }
+
+                // 单图字号：只缩放这一层的行字号，与设置页的整体倍数互不影响
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(stringResource(R.string.label_collage_photo_mark_scale), fontSize = 14.sp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Slider(
+                        value = uiState.collagePhotoMarkScale,
+                        onValueChange = viewModel::onCollagePhotoMarkScaleChanged,
+                        valueRange = WATERMARK_SCALE_MIN..WATERMARK_SCALE_MAX,
+                        steps = ((WATERMARK_SCALE_MAX - WATERMARK_SCALE_MIN) * 20).toInt(),  // 每档 5%
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text("${(uiState.collagePhotoMarkScale * 100).roundToInt()}%", fontSize = 12.sp)
+                }
+
+                // 单图墨色：默认档即白字垫柔和投影，照片亮暗不可控时最稳
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    Text(stringResource(R.string.label_collage_photo_mark_ink), fontSize = 14.sp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    WatermarkInk.entries.forEach { ink ->
+                        FilterChip(
+                            selected = ink == uiState.collagePhotoMarkInk,
+                            onClick = { viewModel.onCollagePhotoMarkInkChanged(ink) },
+                            label = { Text(ink.label, fontSize = 13.sp) },
+                            modifier = Modifier.padding(end = 6.dp)
+                        )
+                    }
+                }
+
+                // 逐格覆写：只改当前选中的那一格，输入框留空即这格不印
+                val slot = uiState.collageSelectedSlot
+                val photo = slot?.let { s -> uiState.collagePhotos.firstOrNull { it.slot == s } }
+                if (slot != null && photo != null) {
+                    OutlinedTextField(
+                        value = photo.markText.orEmpty(),
+                        onValueChange = { viewModel.onCollagePhotoMarkTextChanged(slot, it) },
+                        label = { Text(stringResource(R.string.collage_photo_mark_input, slot + 1)) },
+                        placeholder = { Text(stringResource(R.string.collage_photo_mark_placeholder), fontSize = 13.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = stringResource(R.string.collage_photo_mark_hint),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { viewModel.onCollagePhotoMarkTextReset(slot) }) {
+                            Text(stringResource(R.string.collage_photo_mark_auto), fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 自定义水印输入：与相框页共用同一条设置，只喂给整体水印层；留空则按主图 EXIF 生成水印行
             OutlinedTextField(
                 value = uiState.customWatermark,
                 onValueChange = viewModel::onWatermarkChanged,
@@ -791,6 +988,61 @@ private fun CollageConfigSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
+    }
+}
+
+/**
+ * 底板色板里的一个色块：圆点示色，选中档描一圈主题色
+ * 只用圆点不用文字，二十档颜色才能换行排满一小块区域
+ * @param color 该档底板色（ARGB）
+ * @param selected 是否为当前底板
+ * @param label 档位名，只用于无障碍朗读
+ */
+@Composable
+private fun PlateSwatch(color: Int, selected: Boolean, label: String, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(30.dp)
+            .clip(CircleShape)
+            .background(Color(color))
+            .border(
+                width = if (selected) 2.dp else 1.dp,      // 选中档加粗描边
+                color = if (selected) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.outlineVariant,
+                shape = CircleShape
+            )
+            .clickable(onClickLabel = label, onClick = onClick)
+    )
+}
+
+/**
+ * 自定义底板色的一条滑杆：色相、饱和度、明度共用同一行布局
+ * @param labelRes 通道名的字符串资源
+ * @param value 该通道当前值
+ * @param valueRange 该通道的取值范围（色相 0~360 度，另两档 0~1）
+ * @param valueText 右侧显示的数值文本
+ */
+@Composable
+private fun PlateColorSlider(
+    labelRes: Int,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    valueText: String,
+    onValueChange: (Float) -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text(stringResource(labelRes), fontSize = 14.sp)
+        Spacer(modifier = Modifier.width(8.dp))
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = valueRange,
+            modifier = Modifier.weight(1f)
+        )
+        Text(valueText, fontSize = 12.sp)
     }
 }
 

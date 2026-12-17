@@ -77,8 +77,13 @@ data class FrameUiState(
     val collagePhotos: List<CollagePhoto> = emptyList(),  // 拼图各槽位与其预览位图（槽位固定，序号即摆放位置）
     val collageLayout: CollageLayout = CollageLayout.THREE,  // 拼图版式：1主2辅 / 四宫格 / 九宫格
     val collageRatio: CollageRatio = CollageRatio.SQUARE,  // 拼图画幅比例
-    val collagePlate: CollagePlate = CollagePlate.WHITE,   // 拼图底板与配套水印墨色
+    val collagePlate: CollagePlate = CollagePlate.DEFAULT,   // 拼图底板色（墨色与投影由它推导）
     val collageGeometry: CollageGeometry = CollageGeometry(),  // 拼图版面：留白与格子圆角（与版式一样不持久化）
+    val collageMarkPosition: MarkPos = MarkPos.BAR,  // 整体水印锚点：信息栏或画幅四角
+    val collagePhotoMarkEnabled: Boolean = false,    // 单图水印层开关：关掉则每格都不印自己的水印
+    val collagePhotoMarkPosition: MarkPos = MarkPos.BOTTOM_LEFT,  // 单图水印在所有格子里统一贴哪一角
+    val collagePhotoMarkScale: Float = 1f,           // 单图水印的字号倍数（与整体水印各调各的）
+    val collagePhotoMarkInk: WatermarkInk = WatermarkInk.DEFAULT,  // 单图水印的墨色，DEFAULT 为白字垫投影
     val collageSelectedSlot: Int? = null,                  // 拼图当前选中的槽位
     val collageExifStamp: Int = 0,  // 主图 EXIF 重读完成的计数：EXIF 本身不在状态里，靠它触发拼图水印重绘
     val isLoading: Boolean = false,           // 是否正在加载/保存
@@ -667,13 +672,13 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         collageDecodeJob = viewModelScope.launch {
             restoreJob?.join()  // 等启动期偏好恢复完成，避免按默认字体绘制水印
             _uiState.update { it.copy(isLoading = true) }
-            // 逐张解码到预览尺寸（IO 线程），失败的图片直接跳过
-            val decoded = mutableListOf<Pair<Uri, Bitmap>>()
+            // 逐张解码到预览尺寸（IO 线程），失败的图片直接跳过；顺手读该张自己的 EXIF 供单图水印用
+            val decoded = mutableListOf<Triple<Uri, Bitmap, ShotInfo>>()
             withContext(Dispatchers.IO) {
                 pending.forEach { uri ->
                     if (!isActive) return@withContext  // 任务已取消则停止继续解码
-                    loadBitmapFromUri(app, uri, COLLAGE_PREVIEW_LONG_SIDE, capToTarget = true)
-                        ?.let { decoded += uri to it }
+                    val bitmap = loadBitmapFromUri(app, uri, COLLAGE_PREVIEW_LONG_SIDE, capToTarget = true) ?: return@forEach
+                    decoded += Triple(uri, bitmap, readExifInfo(app, uri))
                 }
             }
             // 任务被取消时回收已解码位图并放弃本次导入
@@ -702,8 +707,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 return@launch
             }
-            val added = decoded.take(slots.size).mapIndexed { index, pair ->
-                CollagePhoto(slots[index], pair.first, pair.second)
+            val added = decoded.take(slots.size).mapIndexed { index, triple ->
+                CollagePhoto(slots[index], triple.first, triple.second, info = triple.third)  // 带上该张的 EXIF，单图水印按格取文案
             }
             _uiState.update {
                 it.copy(
@@ -728,22 +733,57 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /**
-     * 拼图当前应绘制的水印参数：文本行取自主图 EXIF，风格跟随相框页选中的风格
-     * 自定义水印、拍摄时间开关、天数文案及其字体格式、统一风格、导入字体因此全部与相框共用一套设置
+     * 拼图当前应绘制的水印参数（两层一起给）：
+     * 整体层的文本行取自主图 EXIF、样式取自全局设置；单图层的文本按格取自各自 EXIF、样式拼图页自调
+     * 风格、自定义水印、拍摄时间开关、天数文案及其字体格式、统一风格、导入字体因此全部与相框共用一套设置
      * 绘制与保存都调用这里，保证预览和导出一致
      */
     fun collageWatermark(): CollageWatermark {
-        val style = _uiState.value.style  // 相框页当前风格（渐变/白框/暗色/无框）
+        val state = _uiState.value
+        val style = state.style  // 相框页当前风格（渐变/白框/暗色/无框）
         val wm = CollageWatermark(
             lines = watermarkLinesFor(collageExif, style),  // 该风格的水印文本行
             caption = captionFor(collageExif),  // 日期文案行与字体格式
             unify = isUnified(style),  // 该风格是否启用统一水印风格
             typeface = customTypeface,  // 已导入字体
-            style = wmStyle()  // 字号倍数与墨色与相框完全同源
+            style = wmStyle(),  // 整体层字号倍数与墨色与相框完全同源
+            position = state.collageMarkPosition,  // 整体层锚点
+            photoEnabled = state.collagePhotoMarkEnabled,  // 单图层的开关
+            photoPosition = state.collagePhotoMarkPosition,  // 单图层统一贴哪一角
+            photoStyle = WatermarkStyle(state.collagePhotoMarkScale, state.collagePhotoMarkInk.color),  // 单图层独立样式
+            photoMarks = collagePhotoMarks(style)  // 逐格的单图水印内容
         )
-        // 色带高度按真实文本与字体度量现量，文字越少照片能占的高度越大
-        return wm.copy(band = collageWatermarkBand(_uiState.value.collageRatio, wm))
+        // 色带高度按真实文本与字体度量现量，文字越少照片能占的高度越大（角锚时为 0）
+        return wm.copy(band = collageWatermarkBand(state.collageRatio, wm))
     }
+
+    /**
+     * 逐格准备单图水印内容：覆写文本优先（覆写成空白即这格不印），没覆写就用该张自己的 EXIF 行
+     * 开关关掉时直接返回空表，渲染层也整层跳过
+     */
+    private fun collagePhotoMarks(style: FrameStyle): Map<Int, PhotoMark> {
+        val state = _uiState.value
+        if (!state.collagePhotoMarkEnabled) return emptyMap()  // 开关关掉，整层不必准备内容
+        return state.collagePhotos.associate { photo ->
+            val text = photo.markText  // 该格的覆写内容，null 表示跟随该张的 EXIF
+            photo.slot to when {
+                text == null -> PhotoMark(photoMarkLinesFor(photo.info, style), captionFor(photo.info))
+                text.isBlank() -> PhotoMark()  // 覆写成空白即这格不印水印
+                else -> PhotoMark(listOf(text.trim()))  // 覆写内容按单行展示
+            }
+        }
+    }
+
+    // 单格的自动水印行：只读该张自己的 EXIF，刻意不吃全局自定义水印
+    // 全局自定义是整体层的内容，若单格也用它，每格会印出完全相同的一句话，失去"每图独立"的意义
+    private fun photoMarkLinesFor(info: ShotInfo, style: FrameStyle): List<String> =
+        buildWatermarkLines(
+            info,  // 该张的拍摄信息
+            style,  // 风格决定行的结构
+            "",  // 自定义水印不参与
+            _uiState.value.showShotTime,  // 展示拍摄时间
+            dayCaptionFor(info)  // 该张自己的日期文案
+        )
 
     /** 点按画布选中某格，传 null 取消选中 */
     fun onCollageSlotTapped(slot: Int?) {
@@ -793,10 +833,11 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /** 给指定槽位放图（不存在则新增，已存在则替换），并回收被换下的预览位图 */
-    private fun setCollagePhoto(slot: Int, uri: Uri, bitmap: Bitmap) {
+    private fun setCollagePhoto(slot: Int, uri: Uri, bitmap: Bitmap, info: ShotInfo) {
         val replaced = _uiState.value.collagePhotos.firstOrNull { it.slot == slot }?.bitmap
         _uiState.update { state ->
-            val next = state.collagePhotos.filter { it.slot != slot } + CollagePhoto(slot, uri, bitmap)
+            val next = state.collagePhotos.filter { it.slot != slot } +
+                CollagePhoto(slot, uri, bitmap, info = info)  // 新图重读 EXIF，旧的覆写文本随之丢弃
             state.copy(
                 collagePhotos = next.sortedBy { it.slot },
                 collageSelectedSlot = slot,  // 操作完停在这格，方便连续换图
@@ -815,14 +856,16 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         collageDecodeJob = viewModelScope.launch {
             restoreJob?.join()  // 等偏好恢复完成，避免按默认字体绘制水印
             _uiState.update { it.copy(isLoading = true) }
-            val bitmap = withContext(Dispatchers.IO) {
-                loadBitmapFromUri(app, uri, COLLAGE_PREVIEW_LONG_SIDE, capToTarget = true)
+            val decoded = withContext(Dispatchers.IO) {
+                val bitmap = loadBitmapFromUri(app, uri, COLLAGE_PREVIEW_LONG_SIDE, capToTarget = true)
+                    ?: return@withContext null  // 解码失败，保留原图
+                bitmap to readExifInfo(app, uri)  // EXIF 与位图同批读好，回主线程只写一次状态
             }
-            if (bitmap == null) {
+            if (decoded == null) {
                 _uiState.update { it.copy(isLoading = false, messageResId = R.string.load_failed) }
                 return@launch
             }
-            setCollagePhoto(slot, uri, bitmap)
+            setCollagePhoto(slot, uri, decoded.first, decoded.second)
         }
     }
 
@@ -866,10 +909,24 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(collageRatio = ratio) }
     }
 
-    /** 切换拼图底板（同时切换水印墨色） */
+    /** 切换拼图底板（同时切换水印的默认墨色与投影） */
     fun onCollagePlateChanged(plate: CollagePlate) {
         if (_uiState.value.collagePlate == plate) return  // 重复选择不处理
         _uiState.update { it.copy(collagePlate = plate) }
+    }
+
+    /**
+     * 自定义底板色：HSV 滑杆调出来的颜色记作"自定义"档
+     * @param color 不透明 ARGB，墨色与投影仍按亮度自动配
+     */
+    fun onCollagePlateColorChanged(color: Int) {
+        val current = _uiState.value.collagePlate
+        if (current.color == color) return  // 同一色不触发重绘
+        // 色板里正好有同一档时沿用它的名，按钮文案就能显示"底板 酒红"而不是"底板 自定义"
+        val named = COLLAGE_PLATE_PALETTE.firstOrNull { it.color == color }
+        _uiState.update {
+            it.copy(collagePlate = named ?: CollagePlate(COLLAGE_PLATE_CUSTOM_LABEL, color))
+        }
     }
 
     /**
@@ -893,6 +950,51 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         val next = corner.coerceIn(COLLAGE_CORNER_MIN, COLLAGE_CORNER_MAX)
         if (_uiState.value.collageGeometry.corner == next) return  // 数值没变就不触发重绘
         _uiState.update { it.copy(collageGeometry = it.collageGeometry.copy(corner = next)) }
+    }
+
+    /** 整体水印锚点：信息栏或画幅四角，选角时不再预留底部色带 */
+    fun onCollageMarkPositionChanged(pos: MarkPos) {
+        if (_uiState.value.collageMarkPosition == pos) return  // 重复选择不处理
+        _uiState.update { it.copy(collageMarkPosition = pos) }
+    }
+
+    /** 单图水印层的总开关：关掉即所有格子都不印各自的水印 */
+    fun onCollagePhotoMarkEnabledChanged(enabled: Boolean) {
+        if (_uiState.value.collagePhotoMarkEnabled == enabled) return  // 状态未变化不处理
+        _uiState.update { it.copy(collagePhotoMarkEnabled = enabled) }
+    }
+
+    /** 单图水印在所有格子里统一贴哪一角 */
+    fun onCollagePhotoMarkPositionChanged(pos: MarkPos) {
+        if (_uiState.value.collagePhotoMarkPosition == pos) return  // 重复选择不处理
+        _uiState.update { it.copy(collagePhotoMarkPosition = pos) }
+    }
+
+    /** 单图水印的字号倍数：与整体水印各调各的，只影响单图这一层 */
+    fun onCollagePhotoMarkScaleChanged(scale: Float) {
+        if (!scale.isFinite()) return  // 滑杆偶发的非数直接忽略
+        val next = scale.coerceIn(WATERMARK_SCALE_MIN, WATERMARK_SCALE_MAX)
+        if (_uiState.value.collagePhotoMarkScale == next) return  // 数值没变就不触发重绘
+        _uiState.update { it.copy(collagePhotoMarkScale = next) }
+    }
+
+    /** 单图水印的墨色：DEFAULT 表示白字垫柔和投影 */
+    fun onCollagePhotoMarkInkChanged(ink: WatermarkInk) {
+        if (_uiState.value.collagePhotoMarkInk == ink) return  // 重复选择不处理
+        _uiState.update { it.copy(collagePhotoMarkInk = ink) }
+    }
+
+    /**
+     * 覆写某一格的水印文本
+     * @param text 输入框里的内容；空串记作空白，渲染层据此让这格不印水印
+     */
+    fun onCollagePhotoMarkTextChanged(slot: Int, text: String) {
+        updateCollagePhoto(slot) { if (it.markText == text) it else it.copy(markText = text) }
+    }
+
+    /** 让某格回到自动文案：清掉覆写，重新按该张 EXIF 生成 */
+    fun onCollagePhotoMarkTextReset(slot: Int) {
+        updateCollagePhoto(slot) { if (it.markText == null) it else it.copy(markText = null) }
     }
 
     /**
