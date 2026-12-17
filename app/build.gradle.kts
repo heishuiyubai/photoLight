@@ -16,7 +16,7 @@ android {
         applicationId = "com.hongwu.light"
         minSdk = 29  // 代码用到的最高要求 API 为 ImageDecoder（API 28）与 java.time（API 26），30 过严会挡掉大量存量设备
         targetSdk = 36
-        versionCode = 1
+        versionCode = 2
         versionName = "2.0.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
