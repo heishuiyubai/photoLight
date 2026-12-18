@@ -1,6 +1,7 @@
 package com.hongwu.light
 
 import android.net.Uri
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -402,6 +403,15 @@ private fun collageSlotLabel(layout: CollageLayout, slot: Int): String = when (l
     CollageLayout.NINE -> stringResource(R.string.collage_slot_n, slot + 1)  // 第 1 ~ 第 9 格
 }
 
+/** 两次轻点算作"双击"的最大间隔（抬起→再按下）：比系统双击阈值略宽，手抖也不至于判成两次独立点击 */
+private const val COLLAGE_DOUBLE_TAP_MS = 300L
+
+/** 一次按下算作"轻点"而非拖动的最长按住时间，超过它说明用户是在拖画面而不是点格子 */
+private const val COLLAGE_TAP_HOLD_MS = 250L
+
+/** 轻点允许的手指行程上限（按画布短边取比例）：拖动、缩放都会超出，因而不会误判成双击的第一下 */
+private const val COLLAGE_TAP_SLOP_RATIO = 0.02f
+
 /**
  * 拼图页内容：固定格子画布（1 主 2 辅 / 四宫格 / 九宫格）+ 槽位切换 + 版式、画幅、底板与图片操作
  * 格子位置只由 collageSlotRect 决定：照片、选中框、命中检测共用同一个矩形，所以不会错位
@@ -531,15 +541,22 @@ private fun CollageContent(
                         .pointerInput(filled, layout, wm.band, geometry) {
                             // 一段式手势：按下即选中命中的格子，双指捏合缩放该格画面，拖动自由平移画面
                             // 格子位置固定不动，画面超出格子被剪掉、拖出格子露底板，所以不存在"框与照片错位"这类问题
+                            var lastTapSlot: Int? = null   // 上一次"轻点"落在哪一格，用于识别双击；跨手势保留
+                            var lastTapUp = 0L             // 那次轻点抬起的时刻（uptimeMillis）
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)   // 首个按下点
                                 val viewW = size.width.toFloat()                      // 画布像素宽（与绘制同源）
                                 val viewH = size.height.toFloat()                     // 画布像素高
                                 val slot = hitTestCollage(down.position.x, down.position.y, viewW, viewH, filled, layout, wm.band, geometry)  // 按在哪一格
-                                viewModel.onCollageSlotTapped(slot)                   // 按下即选中，点在留白则取消选中
+                                // 同一格在短时间内被再次按下即双击：交换它和上一格（上一格取 ViewModel 里记录的旧选中位）
+                                val doubleTap = slot != null && slot == lastTapSlot &&
+                                    SystemClock.uptimeMillis() - lastTapUp <= COLLAGE_DOUBLE_TAP_MS
+                                lastTapSlot = null                                     // 无论成不成双击，这次都消费掉"上一轻点"
+                                if (doubleTap) viewModel.onCollageSlotDoubleTapped(slot!!) else viewModel.onCollageSlotTapped(slot)
                                 var prevDist = 0f                                     // 上一帧双指间距，0 表示还没基准
                                 var prevCentroid = down.position                      // 上一帧触点中心
                                 var prevCount = 1                                     // 上一帧触点个数
+                                var travel = 0f                                       // 本次手势内手指走过的总距离，用来区分轻点与拖动
                                 while (true) {
                                     val event = awaitPointerEvent()                   // 等待下一个指针事件
                                     val active = event.changes.filter { it.pressed }   // 仍按着的触点
@@ -562,12 +579,22 @@ private fun CollageContent(
                                         prevDist = 0f                                  // 回到单指时清掉缩放基准
                                     }
                                     val delta = centroid - prevCentroid                // 触点中心位移即平移量
-                                    if (!countChanged && delta != Offset.Zero) {       // 换指帧不产生位移
-                                        slot?.let { viewModel.panCollage(it, delta.x / viewW, delta.y / viewH, wm.band) }
+                                    if (!countChanged) {
+                                        travel += delta.getDistance()                  // 累计行程：拖动过就不算轻点
+                                        if (delta != Offset.Zero) {                    // 换指帧不产生位移
+                                            slot?.let { viewModel.panCollage(it, delta.x / viewW, delta.y / viewH, wm.band) }
+                                        }
                                     }
                                     prevCentroid = centroid                            // 更新平移基准
                                     prevCount = active.size                            // 更新触点个数基准
                                     active.forEach { it.consume() }                    // 消费事件，避免与外层滚动抢手势
+                                }
+                                // 只有"快、轻、没双击掉"的这一次才留作双击的前半，避免拖动/缩放被误判成第一下
+                                if (!doubleTap && travel <= minOf(viewW, viewH) * COLLAGE_TAP_SLOP_RATIO &&
+                                    SystemClock.uptimeMillis() - down.uptimeMillis <= COLLAGE_TAP_HOLD_MS
+                                ) {
+                                    lastTapSlot = slot
+                                    lastTapUp = SystemClock.uptimeMillis()
                                 }
                             }
                         }
@@ -1114,7 +1141,7 @@ private fun FrameContent(
                             .fillMaxWidth()
                             .padding(16.dp)
                             .graphicsLayer {
-                                // 仅渐变风格用整图缩放做拖动过渡；白框与暗色的边框和水印需固定，缩放整图会让位置漂移
+                                // 仅背景模糊风格用整图缩放做拖动过渡；白框与暗色的边框和水印需固定，缩放整图会让位置漂移
                                 if (uiState.style == FrameStyle.GRADIENT) {
                                     scaleX = animatedScale / uiState.renderedScale
                                     scaleY = animatedScale / uiState.renderedScale

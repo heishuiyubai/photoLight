@@ -38,6 +38,12 @@ private const val SHADOW_ALPHA = 140
 /** 主体图边缘羽化比例：边缘向内淡出的宽度占短边的比例 */
 private const val EDGE_FEATHER_RATIO = 0.07f
 
+/**
+ * 背景铺底的采样格数：原图先缩到「长边 = 该值」的极小图，再拉回画布尺寸放大绘制。
+ * 一个采样点在画布上覆盖 长边/该值 像素，所以值越小背景越糊；40 时 4000px 宽的图糊成半径约 50px 的柔和色块
+ */
+private const val BG_BLUR_SAMPLES = 20
+
 // ==================== 白色展框风格常量 ====================
 
 /** 展框左右留白占照片短边的比例（参考官方展框实测值） */
@@ -223,7 +229,7 @@ private fun overlayBaseTypeface(customTypeface: Typeface?): Typeface =
 
 /** 相框风格：不同风格的画布构造方式与绘制层完全不同 */
 enum class FrameStyle(val label: String) {
-    GRADIENT("渐变"),      // 原图半透明铺底 + 圆角羽化 + 投影（项目原有风格）
+    GRADIENT("背景模糊"),    // 原图模糊+半透明铺底 + 圆角羽化 + 投影（背景虚化，主体图清晰浮在上面）
     WHITE_MOUNT("白框"),    // 白色扩画布 + 硬边照片 + 底部三行黑色文字（展框风格）
     DARK_PLATE("暗色"),     // 照片主色派生的深色底板 + 偏上圆角照片 + 两行浅色文字
     OVERLAY("无框")         // 照片原尺寸铺满、无背景无边框，文字直接压在底部居中
@@ -318,7 +324,7 @@ private fun unifiedTypeface(caption: CaptionLine?, customTypeface: Typeface?): T
  * @param source 原始图片 Bitmap
  * @param watermarkLines 水印文字列表（内容随风格不同而不同）
  * @param style 相框风格
- * @param bgAlpha 背景透明度 (0-255)，仅渐变风格使用
+ * @param bgAlpha 背景透明度 (0-255)，仅背景模糊风格使用
  * @param mainScale 主体图缩放比例 (0-1)，展框风格下决定留白厚度
  * @param rotation 旋转角度（90 的倍数）
  * @param caption 需要特殊字体格式的文案行，null 表示全部使用风格默认格式
@@ -339,7 +345,7 @@ fun createFrame(
     customTypeface: Typeface? = null,
     watermark: WatermarkStyle = WatermarkStyle()
 ): Bitmap = when (style) {
-    // 渐变风格：画布尺寸等于原图尺寸
+    // 背景模糊风格：画布尺寸等于原图尺寸
     FrameStyle.GRADIENT -> createGradientFrame(source, watermarkLines, bgAlpha, mainScale, rotation, caption, unifyWatermark, customTypeface, watermark)
     // 展框风格：画布尺寸等于照片加边框，需向外扩展
     FrameStyle.WHITE_MOUNT -> createWhiteMountFrame(source, watermarkLines, mainScale, rotation, caption, unifyWatermark, customTypeface, watermark)
@@ -375,7 +381,7 @@ fun createGradientFrame(source: Bitmap, watermarkLines: List<String>, bgAlpha: I
     // 创建 Canvas 用于绘制
     val canvas = Canvas(result)
 
-    // ---------- 第1层：绘制半透明背景（铺满画布） ----------
+    // ---------- 第1层：绘制模糊背景（铺满画布） ----------
     drawBlurredBackground(canvas, rotated, W, H, bgAlpha)
 
     // ---------- 第2层：绘制主体图片 ----------
@@ -985,23 +991,27 @@ private fun darkenToTargetLuma(color: Int, targetLuma: Int): Int {
     )
 }
 
-// ==================== 第1层：半透明背景 ====================
+// ==================== 第1层：模糊背景 ====================
 
 /**
- * 绘制半透明背景
- * 原图铺满整个画布，整体半透明
+ * 绘制模糊背景
+ * 原图先降采样成长边 BG_BLUR_SAMPLES 的极小图，再拉回画布尺寸铺满并整体半透明，得到"背景虚化"的观感
  * @param W 画布宽度
  * @param H 画布高度
  * @param bgAlpha 背景透明度 (0-255)
  */
 private fun drawBlurredBackground(canvas: Canvas, source: Bitmap, W: Int, H: Int, bgAlpha: Int) {
-    // 创建画笔，开启抗锯齿
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-
-    // 绘制原图作为背景（铺满画布，半透明）
-    paint.alpha = bgAlpha  // 设置画笔透明度
-    canvas.drawBitmap(source, 0f, 0f, paint)  // 在 (0,0) 位置绘制原图铺满背景
-    paint.alpha = 255  // 恢复画笔透明度
+    // 降采样尺寸按画布长边归一，横图竖图、缩略图与原图的虚化强度才一致
+    val longSide = max(W, H)                                                      // 画布长边
+    val smallW = (W * BG_BLUR_SAMPLES / longSide).coerceAtLeast(1)                // 采样图宽（保住画幅宽高比）
+    val smallH = (H * BG_BLUR_SAMPLES / longSide).coerceAtLeast(1)                // 采样图高
+    // filter=true 让缩小时做面积平均，这一步已经把细节抹平了，放大只需双线性插值摊成连续色块
+    val small = Bitmap.createScaledBitmap(source, smallW, smallH, true)
+    // FILTER_BITMAP_FLAG 必须开：否则极小图放大绘制会得到硬边马赛克而不是虚化
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    paint.alpha = bgAlpha                                                         // 背景整体半透明，压住亮度
+    canvas.drawBitmap(small, null, RectF(0f, 0f, W.toFloat(), H.toFloat()), paint)  // 铺满画布
+    if (small !== source) small.recycle()                                         // 采样图是一次性的，用完回收
 }
 
 // ==================== 第2层：主体图片 ====================
@@ -1169,8 +1179,8 @@ private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String
     } else {
         // 双行/三行水印：第1行标题，第2行参数/日期文案，第3行（可选）单独成行的拍摄时间
         val threeRows = lines.size >= 3  // 是否三行版式
-        // 各行字号占边框高度的比例：三行时按标题 > 文案 > 时间的层级排列
-        val sizeRatios = if (threeRows) floatArrayOf(0.22f, 0.20f, 0.17f) else floatArrayOf(0.30f, 0.35f)
+        // 各行字号占边框高度的比例：无论两行还是三行都按标题 > 参数（文案）> 时间递减，与白框、暗色同一套层级
+        val sizeRatios = if (threeRows) floatArrayOf(0.22f, 0.20f, 0.17f) else floatArrayOf(0.34f, 0.24f)
         // 各行中心相对边框中心的偏移比例：三行等距分布并整体略向下，避免标题贴住照片底边
         val posOffsets = if (threeRows) floatArrayOf(-0.28f, 0.04f, 0.36f) else floatArrayOf(-0.1f, 0.3f)
         // 各行透明度：标题略淡，日期文案最实，时间为辅助信息略淡

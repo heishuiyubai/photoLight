@@ -121,6 +121,12 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 拼图解码任务：新导入前取消旧任务 */
     private var collageDecodeJob: Job? = null
 
+    /**
+     * 上一次点选「顶掉」的那一格：双击换位要以它为起点
+     * 按下即选中是拼图页跟手的前提，等双击判定出来时选中格早已变成被双击的那格，只能提前把上一格记下来
+     */
+    private var collagePrevSlot: Int? = null
+
     init {
         // 偏好读取、字体解析、SAF 授权查询都是磁盘/ binder IO，
         // 放到 IO 线程执行，避免拖慢首帧（冷启动卡顿）
@@ -332,7 +338,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /**
-     * 切换相框风格（渐变 / 白框 / 暗色 / 无框）
+     * 切换相框风格（背景模糊 / 白框 / 暗色 / 无框）
      * 缩略图覆盖全部 4 种风格、与当前选中风格无关，切换时跳过缩略图重渲染（优化：省 4 次离屏合成）
      */
     fun onStyleChanged(style: FrameStyle) {
@@ -760,7 +766,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
      */
     fun collageWatermark(): CollageWatermark {
         val state = _uiState.value
-        val style = state.style  // 相框页当前风格（渐变/白框/暗色/无框）
+        val style = state.style  // 相框页当前风格（背景模糊/白框/暗色/无框）
         val wm = CollageWatermark(
             lines = watermarkLinesFor(collageExif, style),  // 该风格的水印文本行
             caption = captionFor(collageExif),  // 日期文案行与字体格式
@@ -808,6 +814,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 点按画布选中某格，传 null 取消选中 */
     fun onCollageSlotTapped(slot: Int?) {
         if (_uiState.value.collageSelectedSlot == slot) return  // 重复选中不处理
+        collagePrevSlot = _uiState.value.collageSelectedSlot     // 记下被顶掉的那一格，双击换位要用
         _uiState.update { it.copy(collageSelectedSlot = slot) }
     }
 
@@ -889,23 +896,46 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    /**
+     * 两格互换图片：只改槽位序号，两张图的位图对象与各自的画面参数（缩放/平移/旋转/水印覆写）都跟着图走，不涉及回收
+     * @param to 目标格；它空着时就等于把 from 的图挪过去、from 腾成空格
+     * @return 是否真的动了（源格为空格或两格同号都不动）
+     */
+    private fun swapCollageSlots(from: Int, to: Int): Boolean {
+        if (from == to) return false  // 原地不动
+        val picked = _uiState.value.collagePhotos.firstOrNull { it.slot == from } ?: return false  // 源格本就空
+        val occupant = _uiState.value.collagePhotos.firstOrNull { it.slot == to }  // 目标格里的图，可能为空
+        _uiState.update { state ->
+            state.copy(
+                collagePhotos = state.collagePhotos.mapNotNull { photo ->
+                    when (photo.slot) {
+                        from -> occupant?.copy(slot = from)  // 有对家就互换，目标格空着则这格腾出来
+                        to -> picked.copy(slot = to)          // 这张图挪进目标格
+                        else -> photo                         // 其余格子不受影响
+                    }
+                }.sortedBy { photo -> photo.slot }            // 按槽位排序保持可读
+            )
+        }
+        return true
+    }
+
     /** 把选中格设为主图：与 0 号槽位互换图片，主图为空时直接挪过去 */
     fun onCollageSwapWithMain(slot: Int) {
         if (slot == 0) return  // 已经是主图
-        _uiState.update { state ->
-            val picked = state.collagePhotos.firstOrNull { it.slot == slot } ?: return@update state
-            val main = state.collagePhotos.firstOrNull { it.slot == 0 }
-            // 两张图只是换槽位序号，位图对象本身不动，因此不涉及回收
-            val next = state.collagePhotos.mapNotNull { photo ->
-                when (photo.slot) {
-                    slot -> main?.copy(slot = slot)  // 选中格让给主图（主图为空则该格变空）
-                    0 -> picked.copy(slot = 0)        // 主图位置放入选中格
-                    else -> photo                     // 另一张辅图不受影响
-                }
-            }
-            state.copy(collagePhotos = next.sortedBy { it.slot }, collageSelectedSlot = 0)
-        }
+        if (!swapCollageSlots(slot, 0)) return  // 选中格是空格，没什么可设
+        _uiState.update { it.copy(collageSelectedSlot = 0) }  // 设完把选中落到主图格，便于接着调
         refreshCollageExif()  // 主图换了，水印行要跟着重读
+    }
+
+    /**
+     * 双击某格 = 让它与「上一格」互换，上一格就是这次点选之前选中的那格
+     * 判定放在界面那边（要看两次抬起的间隔），这里只管换；换完把上一格作废，省得第三下连着点又换回去
+     */
+    fun onCollageSlotDoubleTapped(slot: Int) {
+        val other = collagePrevSlot ?: return  // 之前没选过别的格子，没有可换的对象
+        collagePrevSlot = null                 // 本次双击用掉这个锚点
+        if (!swapCollageSlots(other, slot)) return  // 上一格已经被删空，就不折腾了
+        refreshCollageExif()  // 换进来的可能是新的主图（最小槽位），整体水印行要跟着重读
     }
 
     /** 移除某格图片并回收其预览位图 */

@@ -53,7 +53,7 @@ fun readExifInfo(context: Context, uri: Uri): ShotInfo {
 /**
  * 按相框风格生成水印文本行
  * @param info 已读取的 EXIF 信息
- * @param style 相框风格（渐变两行 / 展框三行）
+ * @param style 相框风格（背景模糊两行 / 展框三行）
  * @param custom 用户输入的自定义水印
  * @param showShotTime 是否在拍摄参数位置展示拍摄时间（开启后不再展示快门、光圈等参数）
  * @param dayCaption 日期文案（如"小朋友出生88天"），非空时优先级最高，直接占用参数位置
@@ -65,10 +65,10 @@ fun buildWatermarkLines(
     showShotTime: Boolean = false,
     dayCaption: String? = null
 ): List<String> = when (style) {
-    FrameStyle.GRADIENT -> buildGradientLines(info, custom, showShotTime, dayCaption)  // 渐变风格水印
+    FrameStyle.GRADIENT -> buildGradientLines(info, custom, showShotTime, dayCaption)  // 背景模糊风格水印
     FrameStyle.WHITE_MOUNT -> buildMountLines(info, custom, showShotTime, dayCaption)  // 展框风格水印
     FrameStyle.DARK_PLATE -> buildDarkPlateLines(info, custom, showShotTime, dayCaption)  // 暗色底板风格水印
-    FrameStyle.OVERLAY -> buildGradientLines(info, custom, showShotTime, dayCaption)  // 无框风格沿用渐变的水文行结构
+    FrameStyle.OVERLAY -> buildGradientLines(info, custom, showShotTime, dayCaption)  // 无框风格沿用背景模糊的水印行结构
 }
 
 /** 品牌标语表：仅收录已确认无误的品牌，未命中则不显示标语行 */
@@ -76,7 +76,7 @@ private val BRAND_TAGLINES = mapOf(
     "HASSELBLAD" to "CREATE TO INSPIRE"
 )
 
-/** 渐变风格水印：第1行品牌型号，第2行拍摄参数；自定义水印作为标题行，与时间/文案同开时继续向下排列 */
+/** 背景模糊风格水印：第1行品牌型号，第2行拍摄参数；自定义水印作为标题行，与时间/文案同开时继续向下排列 */
 private fun buildGradientLines(info: ShotInfo, custom: String, showShotTime: Boolean, dayCaption: String?): List<String> {
     // 用户输入优先：作为标题行展示
     val customLine = custom.trim().takeIf { it.isNotEmpty() }
