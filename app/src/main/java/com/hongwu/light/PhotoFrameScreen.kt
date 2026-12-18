@@ -1,5 +1,6 @@
 package com.hongwu.light
 
+import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
 import android.widget.Toast
@@ -125,6 +126,23 @@ fun PhotoFrameApp(
             }
             Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
             viewModel.onMessageShown()
+        }
+    }
+
+    // 分享临时图就绪：拉起系统分享面板。Uri 是 FileProvider 的 content 地址，
+    // 必须带一次性读授权，接收方才有权读我们私有缓存里的这张图
+    uiState.shareUri?.let { uri ->
+        LaunchedEffect(uri) {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = context.contentResolver.getType(uri) ?: "image/*"  // 由扩展名推出 PNG/JPG，接收方按类型过滤
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            // 面板自身也要读授权：系统分享面板会拿 EXTRA_STREAM 渲染图片预览
+            val chooser = Intent.createChooser(send, context.getString(R.string.share_chooser_title))
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            context.startActivity(chooser)
+            viewModel.onShareShown()  // 一次性消费，旋转重建不会重复弹面板
         }
     }
 
@@ -259,15 +277,37 @@ fun PhotoFrameApp(
             )
         },
         floatingActionButton = {
-            // 保存按钮：拼图页保存拼图，相框页保存单图相框
-            if (onCollageScreen && uiState.collagePhotos.isNotEmpty() && !uiState.isLoading) {
-                FloatingActionButton(onClick = viewModel::saveCollage) {
-                    // 不硬编码白字：浅色/动态色主题下 FAB 容器是淡色，用默认 contentColor 保证对比度
-                    Text(stringResource(R.string.action_save), fontSize = 14.sp)
+            // 分享与保存两个入口：分享只写一份临时图交给系统面板，不落相册也不动自定义目录
+            val collageReady = onCollageScreen && uiState.collagePhotos.isNotEmpty() && !uiState.isLoading
+            val frameReady = onFrameScreen && uiState.originalBitmap != null && !uiState.isLoading
+            if (collageReady || frameReady) {
+                // 两页条件互斥，按当前页取各自的动作
+                val onShare = if (collageReady) viewModel::shareCollage else viewModel::share
+                val onSave = if (collageReady) viewModel::saveCollage else viewModel::save
+                // 两个按钮本体：分享用次级容器色与主操作「保存」区分；不硬编码白字，浅色/动态色主题下靠默认 contentColor 保证对比度
+                val buttons: @Composable () -> Unit = {
+                    FloatingActionButton(
+                        onClick = onShare,
+                        containerColor = MaterialTheme.colorScheme.secondaryContainer
+                    ) {
+                        Text(stringResource(R.string.action_share), fontSize = 14.sp)
+                    }
+                    FloatingActionButton(onClick = onSave) {
+                        Text(stringResource(R.string.action_save), fontSize = 14.sp)
+                    }
                 }
-            } else if (onFrameScreen && uiState.originalBitmap != null && !uiState.isLoading) {
-                FloatingActionButton(onClick = viewModel::save) {
-                    Text(stringResource(R.string.action_save), fontSize = 14.sp)
+                // 排法按页面分：相框页底部风格条横向铺开，横排会压住它，所以竖排（保存在原位、分享叠上方）；
+                // 拼图页底部快捷条矮，竖排反而多占一层高度挡住画布，所以沿用横排
+                if (frameReady) {
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) { buttons() }
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) { buttons() }
                 }
             }
         }

@@ -60,6 +60,9 @@
     <string name="action_collage_remove">删除</string>
     <!-- 操作与提示 -->
     <string name="action_save">保存</string>
+    <string name="action_share">分享</string>
+    <string name="share_chooser_title">分享图片</string>
+    <string name="share_failed">分享失败，请重试</string>
     <string name="save_success">已保存到相册（%1$s）</string>
     <string name="save_failed">保存失败，请重试</string>
     <string name="frame_generating">相框生成中…</string>

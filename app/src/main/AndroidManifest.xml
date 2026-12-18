@@ -53,6 +53,18 @@
                 <data android:mimeType="image/*" />
             </intent-filter>
         </activity>
+
+        <!-- 分享临时图：把 cacheDir/share 下的文件转成 content Uri 交给系统分享面板，
+             接收方凭 FLAG_GRANT_READ_URI_PERMISSION 的一次性读授权取图；不导出、不授予写权限 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/share_paths" />
+        </provider>
     </application>
 
 </manifest>

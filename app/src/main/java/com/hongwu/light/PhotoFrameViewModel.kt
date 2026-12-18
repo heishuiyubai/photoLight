@@ -96,7 +96,8 @@ data class FrameUiState(
     val collageExifStamp: Int = 0,  // 主图 EXIF 重读完成的计数：EXIF 本身不在状态里，靠它触发拼图水印重绘
     val isLoading: Boolean = false,           // 是否正在加载/保存
     val messageResId: Int? = null,            // 一次性提示消息的字符串资源 ID
-    val messageArgs: List<String> = emptyList()  // 提示消息的格式化参数（如格式名称）。用 List 而非 Array：data class 对数组按引用比较，会让 StateFlow 的相等性判断失真
+    val messageArgs: List<String> = emptyList(),  // 提示消息的格式化参数（如格式名称）。用 List 而非 Array：data class 对数组按引用比较，会让 StateFlow 的相等性判断失真
+    val shareUri: Uri? = null                   // 一次性分享事件：临时图写好后交给界面拉起系统分享面板，消费即清空
 )
 
 /**
@@ -656,12 +657,18 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         reRenderFrame()  // 字体变化后重新合成
     }
 
+    /** 保存当前相框图到相册或自定义目录 */
+    fun save() = exportFrame(share = false)
+
+    /** 分享当前相框图：与保存同一套导出质量，只是写临时图交给系统面板，不落相册也不动自定义目录 */
+    fun share() = exportFrame(share = true)
+
     /**
-     * 保存当前预览的相框图到相册或自定义目录
+     * 导出当前相框图：share=false 写入相册/自定义目录，share=true 写分享临时图
      * 开启"原图分辨率导出"时对 imageUri 全分辨率重新解码并按当前参数重新合成；
-     * 解码或合成失败（内存不足等）时自动回退为当前预览图，保证保存总能完成
+     * 解码或合成失败（内存不足等）时自动回退为当前预览图，保证导出总能完成
      */
-    fun save() {
+    private fun exportFrame(share: Boolean) {
         if (saveJob?.isActive == true) return  // 上一次导出未结束：忽略重入，避免两次导出互踩同一张预览图
         val state = _uiState.value
         val preview = state.frameBitmap ?: return
@@ -710,20 +717,28 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                     }
                 }
 
-                val success = withContext(Dispatchers.IO) { saveComposedImage(app, exportBmp, format, treeUri, state.fileNamePrefix) }
+                // 分享写临时文件（与保存目录无关），保存才写相册/自定义目录
+                val shareTarget = if (share) {
+                    withContext(Dispatchers.IO) { writeShareImage(app, exportBmp, format, state.fileNamePrefix) }
+                } else null
+                val success = if (share) shareTarget != null else {
+                    withContext(Dispatchers.IO) { saveComposedImage(app, exportBmp, format, treeUri, state.fileNamePrefix) }
+                }
 
                 // 临时导出图 Compose 从未绘制过，无需延迟直接回收
                 if (tempExport) exportBmp.recycle()
                 _uiState.update {
                     it.copy(
                         isLoading = false,
-                        // 失败提示区分场景：自定义目录失败需引导用户重新选择
+                        shareUri = shareTarget,  // 分享成功才带 Uri，界面据此拉起系统面板
+                        // 失败提示区分场景：自定义目录失败需引导用户重新选择；分享成功不弹提示，面板本身就是反馈
                         messageResId = when {
+                            share -> if (shareTarget == null) R.string.share_failed else null
                             success -> R.string.save_success
                             treeUri != null -> R.string.save_failed_custom
                             else -> R.string.save_failed
                         },
-                        messageArgs = if (success) listOf(format.label) else emptyList()  // 成功时提示携带格式名
+                        messageArgs = if (success && !share) listOf(format.label) else emptyList()  // 保存成功时提示携带格式名
                     )
                 }
             } finally {
@@ -737,6 +752,11 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 提示消息展示后清除，避免重组时重复弹出 */
     fun onMessageShown() {
         _uiState.update { it.copy(messageResId = null, messageArgs = emptyList()) }
+    }
+
+    /** 分享面板拉起后清除事件，避免旋转重建时重复弹出 */
+    fun onShareShown() {
+        _uiState.update { it.copy(shareUri = null) }
     }
 
     // ==================== 拼图 ====================
@@ -1185,11 +1205,18 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         dropped.forEach { scheduleRecycle(it) }  // 延迟回收，避免当前帧仍在绘制
     }
 
+    /** 保存拼图到相册或自定义目录 */
+    fun saveCollage() = exportCollage(share = false)
+
+    /** 分享拼图：与保存同一档位、同一套逐格解码，只是写临时图交给系统面板 */
+    fun shareCollage() = exportCollage(share = true)
+
     /**
-     * 保存拼图：按所选分辨率档位的画布尺寸，一格一局地现场解码高清图、画完立刻回收（不受预览 1024 限制）
-     * 单格解码失败时退回该格的预览位图，保证保存总能完成；内存峰值只有「画布 + 当前这一格」
+     * 导出拼图：按所选分辨率档位的画布尺寸，一格一局地现场解码高清图、画完立刻回收（不受预览 1024 限制）
+     * 单格解码失败时退回该格的预览位图，保证导出总能完成；内存峰值只有「画布 + 当前这一格」
+     * @param share true 写分享临时图，false 写相册/自定义目录
      */
-    fun saveCollage() {
+    private fun exportCollage(share: Boolean) {
         if (saveJob?.isActive == true) return  // 上一次导出未结束：忽略重入
         val state = _uiState.value
         val photos = state.collagePhotos  // 当前槽位
@@ -1241,14 +1268,25 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                     }
                     return@launch
                 }
-                val ok = withContext(Dispatchers.IO) { saveComposedImage(app, composed, format, treeUri, state.fileNamePrefix) }
+                // 分享写临时文件（与保存目录无关），保存才写相册/自定义目录
+                val shareTarget = if (share) {
+                    withContext(Dispatchers.IO) { writeShareImage(app, composed, format, state.fileNamePrefix) }
+                } else null
+                val ok = if (share) shareTarget != null else {
+                    withContext(Dispatchers.IO) { saveComposedImage(app, composed, format, treeUri, state.fileNamePrefix) }
+                }
                 // 逐格临时位图已在合成过程中回收干净，这里只剩合成图；预览位图仍显示在界面上，不能在这里回收
                 composed.recycle()
                 _uiState.update {
                     it.copy(
                         isLoading = false,
-                        messageResId = if (ok) R.string.save_success else R.string.save_failed,
-                        messageArgs = if (ok) listOf(format.label) else emptyList()  // 与 save() 一致：失败不带格式参数
+                        shareUri = shareTarget,  // 分享成功才带 Uri，界面据此拉起系统面板
+                        messageResId = when {
+                            share -> if (shareTarget == null) R.string.share_failed else null  // 分享成功不弹提示，面板即反馈
+                            ok -> R.string.save_success
+                            else -> R.string.save_failed
+                        },
+                        messageArgs = if (ok && !share) listOf(format.label) else emptyList()  // 与 save() 一致：失败不带格式参数
                     )
                 }
             } finally {

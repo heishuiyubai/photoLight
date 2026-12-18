@@ -8,6 +8,9 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Log
+import androidx.core.content.FileProvider
+import java.io.File
+import java.io.FileOutputStream
 
 // ==================== 图片保存 ====================
 // 从 FrameRenderer 拆出的独立职责：只负责把渲染完成的相框位图写入
@@ -85,6 +88,45 @@ fun saveComposedImage(
     } else {
         // 已设置自定义目录时写入用户授权的文件夹
         saveToTreeDir(context, bitmap, treeUri, fileName, mime, compressFormat)
+    }
+}
+
+/** 分享临时图所在子目录（cacheDir 下），必须与 res/xml/share_paths.xml 的 cache-path 一致 */
+private const val SHARE_DIR_NAME = "share"
+
+/** 分享临时图的保留时长：超过它的旧图才清理，避免删掉接收方可能还在读的那一张 */
+private const val SHARE_KEEP_MS = 60L * 60 * 1000
+
+/**
+ * 把合成图写成分享用的临时文件，返回可直接交给系统分享面板的 FileProvider Uri
+ * 与保存目录解耦：不论图存到相册还是 SAF 自定义目录，分享一律走 cache——
+ * SAF 的文档 Uri 常被接收方按文件路径解析而读不到，FileProvider 的 content Uri 兼容性最好
+ * @return 写入或转换失败时返回 null
+ */
+fun writeShareImage(context: Context, bitmap: Bitmap, format: ExportFormat, prefix: String?): Uri? {
+    val dir = File(context.cacheDir, SHARE_DIR_NAME)  // 临时图目录
+    if (!dir.exists() && !dir.mkdirs()) {  // 目录建不出来就没法分享
+        Log.e(TAG, "分享失败：无法创建临时目录")
+        return null
+    }
+    // 只清一小时前的旧图：缓存不会无限增长，也不会打断上一次分享的异步上传
+    val cutoff = System.currentTimeMillis() - SHARE_KEEP_MS
+    dir.listFiles()?.forEach { if (it.lastModified() < cutoff) runCatching { it.delete() } }
+
+    val ext = if (format == ExportFormat.PNG) "png" else "jpg"  // 与保存同一套扩展名规则
+    val compressFormat = if (format == ExportFormat.PNG) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+    val file = File(dir, buildExportFileName(prefix, System.currentTimeMillis(), ext))  // 文件名沿用前缀_时间戳
+    return try {
+        FileOutputStream(file).use { os ->
+            // compress 返回 false（如位图已被回收）按失败处理，不能把 0 字节文件交给接收方
+            if (!bitmap.compress(compressFormat, SAVE_QUALITY, os)) throw java.io.IOException("图片压缩失败")
+        }
+        // authority 与 manifest 声明一致；FileProvider 只放行 share_paths.xml 里开放的路径
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    } catch (e: Exception) {
+        Log.e(TAG, "写入分享临时图失败", e)
+        runCatching { file.delete() }  // 清掉半成品
+        null
     }
 }
 
