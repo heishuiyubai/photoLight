@@ -649,6 +649,25 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(screen = AppScreen.COLLAGE) }
     }
 
+    /**
+     * 从图库多选分享直接进九宫格拼图：切页、换成九宫格、把这批图按格子顺序填进去
+     * @param uris 分享出来的图片地址，超过格子数只取前 9 张并提示
+     */
+    fun openCollageWith(uris: List<Uri>) {
+        if (uris.isEmpty()) return  // 没带图就当没这回事，别把用户从当前页面踢走
+        _uiState.update { it.copy(screen = AppScreen.COLLAGE) }  // 直接落到拼图页
+        onCollageLayoutChanged(CollageLayout.NINE)  // 九宫格是格子最多的版式，复用它自己的槽位与回收处理最稳
+        val known = _uiState.value.collagePhotos.map { it.uri }.toSet()  // 已经在格子上的图
+        val fresh = uris.filterNot { it in known }  // 旋转重建、重复投递都会把同一批 uri 再给一次，别导入两遍
+        if (fresh.isEmpty()) return  // 这批图早就拼好了，只切页就够
+        onCollageImagesPicked(fresh)
+        if (uris.size > COLLAGE_MAX_PHOTOS) {  // 一次分享超过 9 张，多出来的会被丢掉，得说一声
+            _uiState.update {
+                it.copy(messageResId = R.string.collage_max_photos, messageArgs = listOf(COLLAGE_MAX_PHOTOS.toString()))
+            }
+        }
+    }
+
     /** 退出拼图页，回到相框页 */
     fun closeCollage() {
         _uiState.update { it.copy(screen = AppScreen.FRAME) }

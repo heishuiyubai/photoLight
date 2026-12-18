@@ -97,13 +97,18 @@ import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PhotoFrameApp(incomingUri: Uri? = null, viewModel: PhotoFrameViewModel = viewModel()) {
+fun PhotoFrameApp(incomingUris: List<Uri> = emptyList(), viewModel: PhotoFrameViewModel = viewModel()) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
 
     // 外部"打开方式/分享"带图进来时，直接走与应用内选图完全相同的流程
-    LaunchedEffect(incomingUri) {
-        incomingUri?.let(viewModel::onImagePicked)
+    // 一张仍是相框页（与旧版逐次一致），多张才交给九宫格拼图
+    LaunchedEffect(incomingUris) {
+        when {
+            incomingUris.isEmpty() -> Unit  // 没有外部图片，什么都不做
+            incomingUris.size == 1 -> viewModel.onImagePicked(incomingUris.first())
+            else -> viewModel.openCollageWith(incomingUris)
+        }
     }
 
     // 平滑缩放动画：拖动过程中实时响应，松手后再渲染实际 Bitmap

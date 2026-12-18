@@ -44,6 +44,15 @@
 
                 <data android:mimeType="image/*" />
             </intent-filter>
+
+            <!-- 系统分享面板：图库多选分享时直接进入九宫格拼图（分享方会带上临时读权限） -->
+            <intent-filter android:label="@string/share_to_collage">
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+
+                <data android:mimeType="image/*" />
+            </intent-filter>
         </activity>
     </application>
 
