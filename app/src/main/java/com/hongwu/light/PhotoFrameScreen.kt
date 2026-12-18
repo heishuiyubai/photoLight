@@ -471,7 +471,10 @@ private fun CollageContent(
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = stringResource(R.string.collage_open_config, ratio.label, uiState.collagePlate.label),
+                    text = stringResource(
+                        R.string.collage_open_config,
+                        ratio.label, uiState.collagePlate.label, uiState.collageExportSide.label
+                    ),
                     fontSize = 13.sp
                 )
             }
@@ -715,6 +718,26 @@ private fun CollageConfigSheet(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // 导出分辨率档位：只决定保存那张画布的长边，预览不受影响
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.horizontalScroll(rememberScrollState())
+            ) {
+                Text(stringResource(R.string.label_collage_export_side), fontSize = 14.sp)
+                Spacer(modifier = Modifier.width(8.dp))
+                CollageExportSide.entries.forEach { item ->
+                    FilterChip(
+                        selected = item == uiState.collageExportSide,
+                        onClick = { viewModel.onCollageExportSideChanged(item) },
+                        label = { Text(item.label, fontSize = 13.sp) },
+                        modifier = Modifier.padding(end = 6.dp)
+                    )
+                }
+            }
+            Text(stringResource(R.string.collage_export_side_hint), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
 
             Spacer(modifier = Modifier.height(8.dp))
 

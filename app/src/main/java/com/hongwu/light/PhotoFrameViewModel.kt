@@ -79,6 +79,7 @@ data class FrameUiState(
     val collageRatio: CollageRatio = CollageRatio.SQUARE,  // 拼图画幅比例
     val collagePlate: CollagePlate = CollagePlate.DEFAULT,   // 拼图底板色（墨色与投影由它推导）
     val collageGeometry: CollageGeometry = CollageGeometry(),  // 拼图版面：留白与格子圆角（与版式一样不持久化）
+    val collageExportSide: CollageExportSide = CollageExportSide.STD,  // 拼图导出画幅档位（与版式一样不持久化）
     val collageMarkPosition: MarkPos = MarkPos.BAR,  // 整体水印锚点：信息栏或画幅四角
     val collagePhotoMarkEnabled: Boolean = false,    // 单图水印层开关：关掉则每格都不印自己的水印
     val collagePhotoMarkPosition: MarkPos = MarkPos.BOTTOM_LEFT,  // 单图水印在所有格子里统一贴哪一角
@@ -952,6 +953,15 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(collageGeometry = it.collageGeometry.copy(corner = next)) }
     }
 
+    /**
+     * 切换拼图导出的画幅档位：画布长边越大，每格分到的像素越多，放过的格子也就越清楚
+     * 只影响保存时那张导出画布，预览不变；档位越高解码与合成越慢、越吃内存
+     */
+    fun onCollageExportSideChanged(side: CollageExportSide) {
+        if (_uiState.value.collageExportSide == side) return  // 重复选择不处理
+        _uiState.update { it.copy(collageExportSide = side) }
+    }
+
     /** 整体水印锚点：信息栏或画幅四角，选角时不再预留底部色带 */
     fun onCollageMarkPositionChanged(pos: MarkPos) {
         if (_uiState.value.collageMarkPosition == pos) return  // 重复选择不处理
@@ -1019,8 +1029,8 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     /**
-     * 保存拼图：按画布尺寸重新解码每格（不受预览 1024 限制），合成后写入相册或自定义目录
-     * 单格解码失败时退回该格的预览位图，保证保存总能完成
+     * 保存拼图：按所选分辨率档位的画布尺寸，一格一局地现场解码高清图、画完立刻回收（不受预览 1024 限制）
+     * 单格解码失败时退回该格的预览位图，保证保存总能完成；内存峰值只有「画布 + 当前这一格」
      */
     fun saveCollage() {
         val state = _uiState.value
@@ -1029,30 +1039,46 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         val app = getApplication<Application>()
         val format = state.exportFormat  // 导出格式
         val treeUri = state.saveTreeUri  // 自定义目录，null 表示系统相册
+        val longSide = state.collageExportSide.longSide  // 本次导出的画布长边档位
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
             // 保存瞬间取一份水印快照，避免与设置页最新值不一致
             val wm = collageWatermark()
-            val fresh = mutableListOf<Bitmap>()  // 本次新解码的导出位图，保存后统一回收
-            val exportPhotos = withContext(Dispatchers.IO) {
-                val photoLongSide = collageExportPhotoLongSide(state.collageLayout)  // 按版式决定单张图的解码尺寸，九宫格不必按整幅尺寸解码
-                photos.map { photo ->
-                    val full = loadBitmapFromUri(app, photo.uri, photoLongSide, capToTarget = true)
-                    if (full == null || full === photo.bitmap) photo else {  // 解码失败则沿用预览位图
-                        fresh += full
-                        photo.copy(bitmap = full)
-                    }
+            // 色带比例按本次画幅重新量一次：档位换了画布高度，让位的像素数也该跟着变
+            val exportWm = wm.copy(band = collageWatermarkBand(state.collageRatio, wm, longSide))
+            val composed = try {
+                withContext(Dispatchers.IO) {
+                    createCollage(
+                        photos, state.collageLayout, state.collageRatio, state.collagePlate, exportWm,
+                        state.collageGeometry,  // 版面参数与预览同源，导出的留白圆角才和屏幕上看到的一致
+                        longSide,
+                        acquire = { photo, side ->
+                            // 逐张按「这格占多少像素 × 这格放大了几倍」定解码尺寸；已在 IO 线程，走阻塞入口
+                            val hi = loadBitmapFromUriBlocking(
+                                app, photo.uri, side, capToTarget = true,
+                                maxBytes = COLLAGE_EXPORT_DECODE_BYTES
+                            )
+                            // 内存不够时先降预算再解一次（宁可少些细节），彻底解不动才退回这格的预览位图
+                            hi ?: loadBitmapFromUriBlocking(
+                                app, photo.uri, side, capToTarget = true,
+                                maxBytes = COLLAGE_EXPORT_DECODE_BYTES / 4
+                            )
+                        },
+                        release = { it.recycle() }  // 画完这格就回收，下一格才有地方放
+                    )
                 }
+            } catch (e: OutOfMemoryError) {
+                // 高档位的导出画布本身就有几十 MB，手机上未必腾得出来；报失败而不是让保存把进程顶崩
+                null
             }
-            val composed = withContext(Dispatchers.IO) {
-                createCollage(
-                    exportPhotos, state.collageLayout, state.collageRatio, state.collagePlate, wm,
-                    state.collageGeometry  // 版面参数与预览同源，导出的留白圆角才和屏幕上看到的一致
-                )
+            if (composed == null) {  // 提示用户降到低一档重来
+                _uiState.update {
+                    it.copy(isLoading = false, messageResId = R.string.collage_export_oom, messageArgs = emptyList())
+                }
+                return@launch
             }
             val ok = withContext(Dispatchers.IO) { saveComposedImage(app, composed, format, treeUri, state.fileNamePrefix) }
-            // 回收导出临时位图与合成图：预览位图仍显示在界面上，不能在这里回收
-            withContext(Dispatchers.IO) { fresh.forEach { it.recycle() } }
+            // 逐格临时位图已在合成过程中回收干净，这里只剩合成图；预览位图仍显示在界面上，不能在这里回收
             composed.recycle()
             _uiState.update {
                 it.copy(

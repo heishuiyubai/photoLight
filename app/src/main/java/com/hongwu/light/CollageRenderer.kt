@@ -24,16 +24,53 @@ const val COLLAGE_PREVIEW_LONG_SIDE = 1024
 /** 拼图导出画布的长边像素：2048 足够社交分享与常规打印，再大解码内存明显上升 */
 const val COLLAGE_EXPORT_LONG_SIDE = 2048
 
+/** 导出解码在"刚好够用"之上多留的一档倍数：解码采样率只能是 2 的幂，请求值给到两倍才能保证实解出来的边长不小于需求 */
+private const val COLLAGE_EXPORT_SAMPLE_HEADROOM = 2f
+
 /**
- * 按版式算导出时单张图的解码长边上限：格子占多小就不需要那么大的源图
- * 九宫格每格只占画幅约三分之一，九张图仍按 2048 解码会同时占上百兆内存；
- * 这里取"单格边长的 2 倍"留出放大余量，且不低于预览尺寸，四宫格与 1主2辅 的结果仍是 2048 不变
- * @param layout 拼图版式
+ * 单格解码请求长边的绝对上限：到这儿就能把 2400 万像素级别的源图按 1 倍整解出来，再大只是喂给下采样的浪费
+ * 它有意高于最高一档画幅（4096）：画幅只管画布多大，格子被放大过就需要比画布更多的源像素，
+ * 拿画幅去夹解码尺寸会把「请求 2 倍冗余」这条规则正好卡断，放大过的格子于是又退回发虚
  */
-fun collageExportPhotoLongSide(layout: CollageLayout): Int {
-    val cols = layout.gridCols.takeIf { it > 0 } ?: 1                    // 非等分版式的主图栏近乎整幅，按单列算
-    return max(COLLAGE_EXPORT_LONG_SIDE / cols * 2, COLLAGE_PREVIEW_LONG_SIDE)
-        .coerceAtMost(COLLAGE_EXPORT_LONG_SIDE)                          // 夹在预览尺寸与画布长边之间
+const val COLLAGE_EXPORT_DECODE_CEILING = 6144
+
+/**
+ * 单格允许解出来的最大字节数：给源图大到离谱（一亿像素级别）的照片兜底，超预算就再翻一倍采样率
+ * 逐格「解码 → 落笔 → 回收」下同一时刻只有一张这么大的临时位图，峰值约是画幅加这一张
+ */
+const val COLLAGE_EXPORT_DECODE_BYTES = 128L shl 20
+
+/**
+ * 算出导出时某一张图该解码到长边多少像素：按「这格在导出画幅里占多少像素 × 这格被放大了几倍」逐张算
+ * 旧版按版式一刀切（九宫格统一 1365），放大过的那格用得上四倍细节却只拿到同样的量，保存出来就是个别格子发虚；
+ * 改成逐张算之后没放大的格子比一刀切更省，放大过的格子才拿得到匹配自己倍率的细节
+ * @param ratio 画幅比例，决定导出画布的宽高
+ * @param band 当前水印带比例，必须与绘制同源，否则格子算大算小都会错
+ * @param geometry 当前版面参数，边距决定格子的实际像素大小
+ * @param longSide 本次导出的画布长边，档位越大格子越大、需要的源图也越大
+ * @return 请求的解码长边上限，不低于预览尺寸，且不高于单格解码硬上限
+ */
+fun collageExportPhotoLongSide(
+    photo: CollagePhoto,
+    layout: CollageLayout,
+    ratio: CollageRatio,
+    band: Float,
+    geometry: CollageGeometry,
+    longSide: Int = COLLAGE_EXPORT_LONG_SIDE
+): Int {
+    val (W, H) = collageCanvasSize(ratio, longSide)                      // 按本次导出画幅换算，与合成时同一份尺寸
+    val cell = collageSlotRect(layout, photo.slot, band, geometry).toPixelRect(W.toFloat(), H.toFloat())  // 这格的像素矩形
+    val zoom = photo.zoom.coerceIn(COLLAGE_MIN_ZOOM, COLLAGE_MAX_ZOOM)   // 画面放大几倍，就要多解几倍的细节
+    val swapped = photo.rotation % 180 != 0                              // 转过 90/270：位图宽高在屏幕上互换
+    val bmpW = if (swapped) photo.bitmap.height else photo.bitmap.width  // 屏幕朝向的位图宽
+    val bmpH = if (swapped) photo.bitmap.width else photo.bitmap.height  // 屏幕朝向的位图高
+    if (bmpW <= 0 || bmpH <= 0) return COLLAGE_PREVIEW_LONG_SIDE         // 位图异常时退回预览尺寸，至少不比现状更糊
+    val aspect = bmpW.toFloat() / bmpH.toFloat()                         // 屏幕朝向的宽高比
+    // cover 是按两轴里更吃紧的那轴放大的，所以两轴都得留够源像素：
+    // 解出的长边 D 需满足 D ≥ 格子宽×zoom（横图即 D 本身）且 D/宽高比 ≥ 格子高×zoom，合并成下面这条
+    val need = max(1f, aspect) * max(cell.width() * zoom / aspect, cell.height() * zoom)
+    return (need * COLLAGE_EXPORT_SAMPLE_HEADROOM).roundToInt()
+        .coerceIn(COLLAGE_PREVIEW_LONG_SIDE, COLLAGE_EXPORT_DECODE_CEILING)  // 不低于预览尺寸，也不越过单格硬上限
 }
 
 /** 默认画幅留白：格子区到画幅边的距离，按各自轴向的画幅长度取比例 */
@@ -130,6 +167,17 @@ val COLLAGE_MARK_POSITIONS: List<MarkPos> = MarkPos.entries.toList()
 
 /** 单图水印可选的锚点：格子四角（信息栏对它无意义，剔除） */
 val COLLAGE_PHOTO_MARK_POSITIONS: List<MarkPos> = MarkPos.entries.filter { it != MarkPos.BAR }
+
+/**
+ * 拼图导出画幅档位：画布长边像素，界面按这个顺序排
+ * 档位只决定"整张图有多少像素"，不决定单格锐不锐（那是源图细节 ÷ 格子像素×放大倍数 的事），
+ * 所以放得越大只是文件越大、保存越慢；4096 时九宫格单格约 1180px，社交与小幅打印都够
+ */
+enum class CollageExportSide(val label: String, val longSide: Int) {
+    STD("2048", 2048),        // 默认档，分享够用、保存最快
+    HIGH("3072", 3072),       // 中间档
+    MAX("4096", 4096)         // 最高档，画布本身约 37MB
+}
 
 /** sRGB 单通道去伽马后的线性值（WCAG 相对亮度的算法） */
 private fun srgbLinear(channel: Int): Float {
@@ -360,11 +408,12 @@ fun collageCanvasSize(ratio: CollageRatio, longSide: Int): Pair<Int, Int> =
  * 统一用导出尺寸量，预览与导出得到同一个比例，版式因此完全一致
  * @param ratio 画幅比例
  * @param watermark 已经准备好的水印参数（文本行、文案格式、统一风格、导入字体）
+ * @param longSide 量取基准的画布长边，与本次导出档位一致即可（带高是按比例量的，跨档位比例几乎不变）
  */
-fun collageWatermarkBand(ratio: CollageRatio, watermark: CollageWatermark): Float {
+fun collageWatermarkBand(ratio: CollageRatio, watermark: CollageWatermark, longSide: Int = COLLAGE_EXPORT_LONG_SIDE): Float {
     // 角锚水印直接压在画面上，不给格子让位，所以根本不切色带
     if (watermark.position != MarkPos.BAR) return 0f
-    val (W, H) = collageCanvasSize(ratio, COLLAGE_EXPORT_LONG_SIDE)   // 以导出尺寸为量取基准
+    val (W, H) = collageCanvasSize(ratio, longSide)                   // 以导出尺寸为量取基准
     val shortSide = min(W.toFloat(), H.toFloat())                     // 水印字号按短边换算
     val used = measureStackedWatermarkHeight(H, watermark.lines, watermark.caption, watermark.unify, watermark.typeface, shortSide, watermark.style)
     if (used <= 0f) return BAND_MIN                                   // 没有文字时只留最小底部收口
@@ -534,10 +583,11 @@ private fun coverDstRect(bmp: Bitmap, cell: RectF, rotation: Int): RectF? {
  * 按缩放、平移与旋转算出画面最终的绘制矩形与整图采样区
  * zoom 只改画面大小（以画面中心为锚点），pan 只改中心位置，两者都不裁图，所以任何时候拖得动
  * 矩形仍按未旋转的画面对算，旋转由绘制方绕画面中心补一次 canvas.rotate
+ * @param bitmap 这一格真正要画的位图（预览是 1024 预览图，导出是现场解码出来的高清图）
  * @return 源矩形（整张位图）与目标矩形；尺寸异常时返回 null 表示这格不画
  */
-private fun collagePlacement(photo: CollagePhoto, cell: RectF): Pair<Rect, RectF>? {
-    val base = coverDstRect(photo.bitmap, cell, photo.rotation) ?: return null  // 算上旋转后刚好铺满格子的绘制矩形
+private fun collagePlacement(photo: CollagePhoto, bitmap: Bitmap, cell: RectF): Pair<Rect, RectF>? {
+    val base = coverDstRect(bitmap, cell, photo.rotation) ?: return null  // 算上旋转后刚好铺满格子的绘制矩形
     val zoom = photo.zoom.coerceIn(COLLAGE_MIN_ZOOM, COLLAGE_MAX_ZOOM)    // 兜住越界的倍数
     val dstW = base.width() * zoom                                        // 实际绘制宽
     val dstH = base.height() * zoom                                       // 实际绘制高
@@ -545,12 +595,89 @@ private fun collagePlacement(photo: CollagePhoto, cell: RectF): Pair<Rect, RectF
     val centerX = cell.left + (photo.panX.coerceIn(PAN_LIMIT_MIN, PAN_LIMIT_MAX)) * cell.width()
     val centerY = cell.top + (photo.panY.coerceIn(PAN_LIMIT_MIN, PAN_LIMIT_MAX)) * cell.height()
     val dst = RectF(centerX - dstW / 2f, centerY - dstH / 2f, centerX + dstW / 2f, centerY + dstH / 2f)
-    return Rect(0, 0, photo.bitmap.width, photo.bitmap.height) to dst      // 采样整张图，不按格子比例裁
+    return Rect(0, 0, bitmap.width, bitmap.height) to dst                 // 采样整张图，不按格子比例裁
 }
 
 /**
- * 绘制拼图：底板铺色 → 各格画面按自身比例自由缩放平移旋转（超出格子部分裁掉，拖出格子露出底板）
- * → 开了圆角就用底板色补掉四角 → 该格自己的角锚水印 → 选中格虚线框 → 整体水印（信息栏或画幅四角）
+ * 一套跨格子复用的绘制画笔：照片画笔、补圆角遮罩画笔与遮罩胀出量
+ * 逐格流式导出时要在一格接一格的循环外面建好，免得每格重复构造 Paint
+ */
+private class CollageBrush(plate: CollagePlate, w: Float, h: Float) {
+    val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply { color = plate.color }  // 照片画笔：双线性过滤防锯齿，颜色即底板色
+    val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = plate.color }  // 补圆角用的画笔，颜色与底板一致
+    val bleed = max(1f, min(w, h) / 400f)  // 遮罩外轮廓的胀出量：够盖过一条抗锯齿带即可，预览与导出都留得住
+}
+
+/**
+ * 画一格：画面按自身比例自由缩放平移旋转（超出格子部分裁掉，拖出格子露出底板）
+ * → 开了圆角就用底板色补掉四角 → 该格自己的角锚单图水印
+ * @param bitmap 这一格真正落笔的位图：预览传 1024 预览图，流式导出传现场解出来的高清图
+ * @param brush 复用中的画笔组
+ * @param watermark 两层水印参数（这里只用到单图那一层的开关、位置、内容与样式）
+ */
+private fun drawCollageCell(
+    canvas: Canvas,
+    cell: RectF,
+    photo: CollagePhoto,
+    bitmap: Bitmap,
+    geometry: CollageGeometry,
+    brush: CollageBrush,
+    watermark: CollageWatermark
+) {
+    val placement = collagePlacement(photo, bitmap, cell) ?: return  // 整图采样区 + 缩放平移后的绘制矩形
+    val radius = collageCornerRadius(cell, geometry)      // 该格的圆角半径，0 表示直角
+    canvas.save()                                        // 画面允许拖出格子，绘制前必须先框住这一格
+    canvas.clipRect(cell)                                // 溢出部分剪掉，绝不压到隔壁格子或水印带
+    // 旋转排在裁切之后：裁剪框始终跟着格子走，转动的只是格子里的画面
+    if (photo.rotation != 0) canvas.rotate(photo.rotation.toFloat(), placement.second.centerX(), placement.second.centerY())
+    canvas.drawBitmap(bitmap, placement.first, placement.second, brush.paint)  // 按原图比例摆放
+    canvas.restore()
+    roundCornerMask(cell, radius, brush.bleed)?.let { mask ->
+        // 补角单独一层裁切在格子里：外轮廓胀出格外的部分被切掉，就不会蹭到邻格或水印带；
+        // 这一层不带旋转，遮罩始终正着贴合格子
+        canvas.save()
+        canvas.clipRect(cell)
+        canvas.drawPath(mask, brush.maskPaint)
+        canvas.restore()
+    }
+    if (watermark.photoEnabled) {
+        // 单图水印排在补角之后：仍裁在格子内，圆角开的四角不会把文字切出一半
+        val mark = watermark.photoMarks[photo.slot]
+        if (mark != null && mark.lines.isNotEmpty()) {
+            canvas.save()
+            canvas.clipRect(cell)                            // 单格水印绝不压到邻格
+            drawMarkAtCorner(
+                canvas, cell, watermark.photoPosition, mark.lines, mark.caption,
+                watermark.unify, watermark.typeface, MARK_INK, MARK_SHADOW, watermark.photoStyle
+            )
+            canvas.restore()
+        }
+    }
+}
+
+/**
+ * 画最上层那个横跨整幅的水印：信息栏落在底部色带里不压照片，四角则直接压在画面上（此时 band 为 0，格子占满画幅）
+ * @param plate 底板，信息栏那一档的墨色要按底板对比度择优
+ */
+private fun drawCollageTopMark(canvas: Canvas, W: Int, H: Int, plate: CollagePlate, watermark: CollageWatermark) {
+    if (watermark.lines.isEmpty()) return                 // 没有文字就不画
+    if (watermark.position == MarkPos.BAR) {
+        drawStackedWatermark(
+            canvas, W, H, watermark.lines, watermark.caption,
+            watermark.unify, watermark.typeface, inkColor = plate.ink, shadowColor = plate.shadow, watermark = watermark.style
+        )
+    } else {
+        // 角上的整体水印叠在照片而非纯色底板上，所以默认墨色跟单图一样走白字垫投影，
+        // 不再用底板推出来的对比色——那档颜色是按纯色带选的，压在画面上可能两头不讨好
+        drawMarkAtCorner(
+            canvas, RectF(0f, 0f, W.toFloat(), H.toFloat()), watermark.position, watermark.lines, watermark.caption,
+            watermark.unify, watermark.typeface, MARK_INK, MARK_SHADOW, watermark.style
+        )
+    }
+}
+
+/**
+ * 绘制拼图：底板铺色 → 逐格调用 drawCollageCell → 选中格虚线框 → 整体水印
  * 两层水印各自独立开关、各自一套字号与墨色，可同时开启叠在同一张画布上
  * 预览（Compose 原生画布）与导出（位图画布）共用，画布尺寸由调用方显式传入
  * @param W 画布宽度像素（预览传 DrawScope 宽度，导出传位图宽度）
@@ -577,11 +704,8 @@ fun drawCollage(
 ) {
     val w = W.toFloat()                                     // 画布宽度
     val h = H.toFloat()                                     // 画布高度
-    val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)  // 照片画笔：双线性过滤防锯齿
-    paint.color = plate.color                               // 底板颜色
-    canvas.drawRect(0f, 0f, w, h, paint)                    // 铺底板
-    val maskPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = plate.color }  // 补圆角用的画笔，颜色与底板一致
-    val bleed = max(1f, min(w, h) / 400f)  // 遮罩外轮廓的胀出量：够盖过一条抗锯齿带即可，预览与导出都留得住
+    val brush = CollageBrush(plate, w, h)                   // 一格一格共用的画笔组
+    canvas.drawRect(0f, 0f, w, h, brush.paint)              // 铺底板
 
     val stroke = (w / 300f).coerceIn(2f, 9f)                // 选中框线宽随画幅等比变化，预览与导出粗细一致
     val inset = stroke / 2f                                 // 描边中心线内缩半个线宽，正好压在格子轮廓上
@@ -594,36 +718,9 @@ fun drawCollage(
     photos.forEach { photo ->
         // 格子矩形按量出的色带比例计算：文字少照片就大，文字多照片自动让位
         val cell = collageSlotRect(layout, photo.slot, watermark.band, geometry).toPixelRect(w, h)  // 该槽位的像素矩形
-        val placement = collagePlacement(photo, cell) ?: return@forEach  // 整图采样区 + 缩放平移后的绘制矩形
-        val radius = collageCornerRadius(cell, geometry)      // 该格的圆角半径，0 表示直角
-        canvas.save()                                        // 画面允许拖出格子，绘制前必须先框住这一格
-        canvas.clipRect(cell)                                // 溢出部分剪掉，绝不压到隔壁格子或水印带
-        // 旋转排在裁切之后：裁剪框始终跟着格子走，转动的只是格子里的画面
-        if (photo.rotation != 0) canvas.rotate(photo.rotation.toFloat(), placement.second.centerX(), placement.second.centerY())
-        canvas.drawBitmap(photo.bitmap, placement.first, placement.second, paint)  // 按原图比例摆放
-        canvas.restore()
-        roundCornerMask(cell, radius, bleed)?.let { mask ->
-            // 补角单独一层裁切在格子里：外轮廓胀出格外的部分被切掉，就不会蹭到邻格或水印带；
-            // 这一层不带旋转，遮罩始终正着贴合格子
-            canvas.save()
-            canvas.clipRect(cell)
-            canvas.drawPath(mask, maskPaint)
-            canvas.restore()
-        }
-        if (watermark.photoEnabled) {
-            // 单图水印排在补角之后：仍裁在格子内，圆角开的四角不会把文字切出一半
-            val mark = watermark.photoMarks[photo.slot]
-            if (mark != null && mark.lines.isNotEmpty()) {
-                canvas.save()
-                canvas.clipRect(cell)                            // 单格水印绝不压到邻格
-                drawMarkAtCorner(
-                    canvas, cell, watermark.photoPosition, mark.lines, mark.caption,
-                    watermark.unify, watermark.typeface, MARK_INK, MARK_SHADOW, watermark.photoStyle
-                )
-                canvas.restore()
-            }
-        }
+        drawCollageCell(canvas, cell, photo, photo.bitmap, geometry, brush, watermark)  // 预览一律用界面上这张位图
         if (photo.slot == selectedSlot) {                         // 仅界面需要选中提示
+            val radius = collageCornerRadius(cell, geometry)      // 虚线框要跟这一格的圆角
             frame.color = selectionColor
             val box = RectF(cell).apply { inset(inset, inset) }   // 内缩半个线宽，虚线正好压在格子轮廓上
             val arc = (radius - inset).coerceAtLeast(0f)          // 虚线框跟着圆角，但不能缩成负的半径
@@ -631,22 +728,7 @@ fun drawCollage(
         }
     }
 
-    // 整体水印：信息栏落在底部色带里不压照片，四角则直接压在画面上（此时 band 为 0，格子占满画幅）
-    if (watermark.lines.isNotEmpty()) {
-        if (watermark.position == MarkPos.BAR) {
-            drawStackedWatermark(
-                canvas, W, H, watermark.lines, watermark.caption,
-                watermark.unify, watermark.typeface, inkColor = plate.ink, shadowColor = plate.shadow, watermark = watermark.style
-            )
-        } else {
-            // 角上的整体水印叠在照片而非纯色底板上，所以默认墨色跟单图一样走白字垫投影，
-            // 不再用底板推出来的对比色——那档颜色是按纯色带选的，压在画面上可能两头不讨好
-            drawMarkAtCorner(
-                canvas, RectF(0f, 0f, w, h), watermark.position, watermark.lines, watermark.caption,
-                watermark.unify, watermark.typeface, MARK_INK, MARK_SHADOW, watermark.style
-            )
-        }
-    }
+    drawCollageTopMark(canvas, W, H, plate, watermark)      // 最上层的整幅水印
 }
 
 /**
@@ -670,10 +752,13 @@ fun hitTestCollage(
 }
 
 /**
- * 生成拼图导出图
+ * 生成拼图导出图：一格一局地「解码 → 落笔 → 回收」，不再一次性把 9 张高清图全攥在手里
+ * 内存峰值因此只剩「导出画布 + 当前这一格的高清图」，4096 档九宫格才解得开
  * @param ratio 画幅比例
  * @param geometry 版面参数，与预览用同一份，导出图的留白和圆角才和屏幕上看到的一致
- * @param longSide 导出画布长边像素
+ * @param longSide 导出画布长边（对应界面上的分辨率档位）
+ * @param acquire 按「这张图 + 这一格该解多大」取高清位图，返回 null 表示沿用界面上那张预览图；必须在 IO 线程调用的阻塞版解码
+ * @param release 画完就回收 acquire 出来的临时位图（界面正在显示的预览图不会被传进来）
  * @return 合成好的位图，调用方负责回收
  */
 fun createCollage(
@@ -683,11 +768,26 @@ fun createCollage(
     plate: CollagePlate,
     watermark: CollageWatermark,
     geometry: CollageGeometry,
-    longSide: Int = COLLAGE_EXPORT_LONG_SIDE
+    longSide: Int = COLLAGE_EXPORT_LONG_SIDE,
+    acquire: (CollagePhoto, Int) -> Bitmap? = { _, _ -> null },
+    release: (Bitmap) -> Unit = {}
 ): Bitmap {
     val (W, H) = collageCanvasSize(ratio, longSide)                 // 导出画布尺寸
     val result = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888) // 底板为纯色，无需透明通道
-    // selectedSlot 传 null：导出图不带选中框
-    drawCollage(Canvas(result), W, H, photos, layout, plate, geometry, null, 0, watermark)
+    val canvas = Canvas(result)
+    val w = W.toFloat()
+    val h = H.toFloat()
+    val brush = CollageBrush(plate, w, h)                           // 逐格复用的画笔组
+    canvas.drawRect(0f, 0f, w, h, brush.paint)                      // 铺底板
+    photos.forEach { photo ->
+        val cell = collageSlotRect(layout, photo.slot, watermark.band, geometry).toPixelRect(w, h)  // 这格的像素矩形，与预览/命中同源
+        // 该格需要多大的源图，取决于它在这档画幅里占多少像素、又被放大了几倍
+        val side = collageExportPhotoLongSide(photo, layout, ratio, watermark.band, geometry, longSide)
+        val fresh = acquire(photo, side)                            // 现场解码，解不出来就退回界面那张预览图
+        drawCollageCell(canvas, cell, photo, fresh ?: photo.bitmap, geometry, brush, watermark)
+        if (fresh != null && fresh !== photo.bitmap) release(fresh) // 画完立刻回收，下一格才有地方放
+    }
+    // 整幅水印排在所有格子之后，与预览的绘制顺序一致
+    drawCollageTopMark(canvas, W, H, plate, watermark)
     return result
 }

@@ -17,7 +17,10 @@
     <string name="collage_hint">点按格子选中，双指捏合缩放该格画面、拖动可自由移动（拖出格子或缩到比格子小会露出底板），「旋转」把选中格画面顺时针转 90 度；水印沿用相框页当前风格与文案设置</string>
     <string name="collage_importing">正在读取图片…</string>
     <string name="title_collage_config">拼图配置</string>
-    <string name="collage_open_config">画幅 %1$s · 底板 %2$s</string>
+    <string name="collage_open_config">画幅 %1$s · 底板 %2$s · 导出 %3$s</string>
+    <string name="label_collage_export_side">导出分辨率</string>
+    <string name="collage_export_oom">内存不足，导出分辨率调低一档再试</string>
+    <string name="collage_export_side_hint">数字是导出画布的长边像素。档位越高每格分到的像素越多，放大过的格子也越清楚；代价是保存更慢、更吃内存</string>
     <string name="collage_config_watermark_note">整体水印的字号与颜色在右上角「设置」里调整，对相框和拼图同时生效</string>
     <string name="label_collage_mark_pos">整体位置</string>
     <string name="label_collage_photo_mark">单图水印</string>
