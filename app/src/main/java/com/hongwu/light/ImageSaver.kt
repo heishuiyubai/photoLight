@@ -102,14 +102,21 @@ private fun saveToGallery(
     val contentValues = ContentValues().apply {
         put(MediaStore.Images.Media.DISPLAY_NAME, fileName)  // 文件名（前缀_时间戳.后缀）
         put(MediaStore.Images.Media.MIME_TYPE, mime)  // MIME 类型
-        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES)  // 保存路径：Pictures
+        // 保存路径：Pictures/Light 子目录，导出图在相册里自动归组，不与用户照片混排
+        put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Light")
         put(MediaStore.Images.Media.DATE_ADDED, timestamp / 1000)  // 添加时间（秒）
         put(MediaStore.Images.Media.DATE_TAKEN, timestamp)  // 拍摄时间（毫秒）
         put(MediaStore.Images.Media.IS_PENDING, 1)  // 标记为待完成，防止相册提前拉取未写完的图片
     }
 
     val resolver = context.contentResolver  // 获取内容解析器
-    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
+    // insert 在部分机型/异常状态下也会抛异常（SecurityException 等），统一按保存失败处理
+    val uri = try {
+        resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, contentValues)
+    } catch (e: Exception) {
+        Log.e(TAG, "保存图片失败：创建相册记录异常", e)
+        null
+    }
     if (uri == null) {
         Log.e(TAG, "保存图片失败：无法创建相册记录")
         return false
@@ -118,17 +125,20 @@ private fun saveToGallery(
     return try {
         // 打开输出流，按所选格式写入图片数据（PNG 无损、忽略质量参数；JPG 按 SAVE_QUALITY 压缩）
         val os = resolver.openOutputStream(uri) ?: throw java.io.IOException("无法打开输出流")
-        os.use { bitmap.compress(compressFormat, SAVE_QUALITY, it) }
+        // compress 返回 false 即压缩失败（如位图已被回收）：必须按失败处理，否则相册留下 0 字节图还提示成功
+        val ok = os.use { bitmap.compress(compressFormat, SAVE_QUALITY, it) }
+        if (!ok) throw java.io.IOException("图片压缩失败")
 
         // 写入完成后解除 IS_PENDING 状态，相册即可见
         contentValues.clear()  // 清空内容值
         contentValues.put(MediaStore.Images.Media.IS_PENDING, 0)  // 标记为完成
-        resolver.update(uri, contentValues, null, null)  // 更新记录
+        // 解除失败时图片永远 pending 不可见，同样按失败处理
+        if (resolver.update(uri, contentValues, null, null) <= 0) throw java.io.IOException("更新相册记录失败")
         true
     } catch (e: Exception) {
         Log.e(TAG, "保存图片失败", e)
-        // 写入失败时删除记录，避免相册留下空/孤儿条目
-        resolver.delete(uri, null, null)
+        // 写入失败时删除记录，避免相册留下空/孤儿条目；清理动作自身再抛异常也不能崩溃
+        runCatching { resolver.delete(uri, null, null) }
         false
     }
 }
@@ -166,7 +176,8 @@ private fun saveToTreeDir(
     return try {
         // 打开输出流写入图片数据
         val os = resolver.openOutputStream(fileUri) ?: throw java.io.IOException("无法打开输出流")
-        os.use { bitmap.compress(compressFormat, SAVE_QUALITY, it) }
+        val ok = os.use { bitmap.compress(compressFormat, SAVE_QUALITY, it) }
+        if (!ok) throw java.io.IOException("图片压缩失败")  // 压缩失败按保存失败处理，不留 0 字节文件
         true
     } catch (e: Exception) {
         Log.e(TAG, "写入自定义目录失败", e)

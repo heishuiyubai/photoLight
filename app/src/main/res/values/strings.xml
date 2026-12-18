@@ -64,6 +64,8 @@
     <string name="save_failed">保存失败，请重试</string>
     <string name="frame_generating">相框生成中…</string>
     <string name="load_failed">图片加载失败，请重试</string>
+    <string name="render_failed">内存不足，预览更新失败，请换用更小的图片</string>
+    <string name="operation_failed">操作失败，请重试</string>
     <string name="frame_preview_desc">相框预览</string>
     <!-- 工具栏图标无障碍描述 -->
     <string name="action_back_desc">返回</string>
@@ -121,7 +123,7 @@
     <string name="font_missing_glyphs">该字体缺少「%1$s」等字形，这些字符仍会用系统字体显示</string>
     <string name="settings_save_location_title">保存位置</string>
     <string name="label_save_location">当前保存位置</string>
-    <string name="save_location_default">系统相册（Pictures）</string>
+    <string name="save_location_default">系统相册（Pictures/Light）</string>
     <string name="action_pick_dir">选择目录</string>
     <string name="action_reset_dir">恢复默认</string>
     <string name="save_location_hint">选择自定义目录后，图片将写入该文件夹并使用相同文件名。若目录不在相册扫描范围内，图片可能不会出现在系统相册中；恢复默认后重新保存到系统相册。</string>

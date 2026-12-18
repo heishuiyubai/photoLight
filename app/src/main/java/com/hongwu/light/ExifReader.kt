@@ -209,8 +209,9 @@ private fun formatShotTime(raw: String?): String? {
     // 空值视为无拍摄时间
     val text = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     // 解析 EXIF 固定格式；单独构造实例避免 SimpleDateFormat 非线程安全问题
+    // 关闭宽松解析：默认 lenient 会把 "2023:02:30" 之类非法时间进位成 3 月 2 日照常显示
     val date = runCatching {
-        SimpleDateFormat(EXIF_TIME_PATTERN, Locale.US).parse(text)
+        SimpleDateFormat(EXIF_TIME_PATTERN, Locale.US).apply { isLenient = false }.parse(text)
     }.getOrNull() ?: return text  // 格式异常时直接显示原文
     // 输出去掉秒的紧凑格式
     return SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(date)
@@ -282,8 +283,8 @@ private fun toTitleCase(raw: String): String {
 
 // -------- 格式化工具函数 --------
 
-/** 解析 "分子/分母" 形式的分数为 Double，解析失败或分母为 0 时返回 null */
-private fun parseRatio(raw: String): Double? {
+/** 解析 "分子/分母" 形式的分数为 Double，解析失败或分母为 0 时返回 null（internal 供 JVM 单测） */
+internal fun parseRatio(raw: String): Double? {
     val parts = raw.split("/")
     if (parts.size != 2) return null
     val num = parts[0].toDoubleOrNull() ?: return null
@@ -293,7 +294,7 @@ private fun parseRatio(raw: String): Double? {
 }
 
 /** 将曝光时间转为可读格式，不足 1 秒用 "1/10" 分数格式，≥1 秒用 "2s" */
-private fun formatShutterSpeed(raw: String): String {
+internal fun formatShutterSpeed(raw: String): String {
     // 统一换算成秒：兼容分数 "1/10" 与小数 "0.1" 两种 EXIF 存储格式
     val seconds: Double = if (raw.contains("/")) {
         parseRatio(raw) ?: return raw
@@ -314,14 +315,14 @@ private fun formatShutterSpeed(raw: String): String {
 }
 
 /** 将光圈值转为可读格式，如 "f/2.8" */
-private fun formatAperture(raw: String): String {
+internal fun formatAperture(raw: String): String {
     val fVal = parseRatio(raw) ?: return raw
     return if (fVal == fVal.toLong().toDouble()) "f/${fVal.toLong()}"
     else String.format(Locale.US, "f/%.1f", fVal)
 }
 
 /** 将焦距转为可读格式，如 "24mm" */
-private fun formatFocalLength(raw: String): String {
+internal fun formatFocalLength(raw: String): String {
     val mm = parseRatio(raw) ?: return raw
     return if (mm == mm.toLong().toDouble()) "${mm.toLong()}mm"
     else String.format(Locale.US, "%.1fmm", mm)

@@ -69,7 +69,8 @@ object FontManager {
     }
 
     /**
-     * 提交字体：删除旧的导入文件并把临时文件重命名为正式文件名
+     * 提交字体：先把临时文件重命名为正式文件名，成功后再清理旧文件。
+     * 顺序不能反：先删旧字体再 rename 时，rename 失败会让旧字体已丢、偏好指向不存在的文件
      * @return 成功返回最终字体信息，重命名失败返回 null
      */
     fun commitFont(context: Context, pending: PendingFont): ImportedFont? {
@@ -77,23 +78,22 @@ object FontManager {
         val dir = fontDir(context)
         // 临时文件的文件名，用于清理时跳过它
         val tempName = File(pending.tempPath).name
-        // 清理旧的正式字体与其他残留临时文件
-        dir.listFiles()?.forEach { file ->
-            val isOldFont = file.name.startsWith(FONT_FILE_PREFIX)  // 旧正式字体
-            val isStalePending = file.name.startsWith(PENDING_FILE_PREFIX) && file.name != tempName  // 其他残留临时文件
-            if (isOldFont || isStalePending) file.delete()
-        }
         // 目标文件：正式前缀 + 新后缀
         val target = File(dir, pending.fileName)
-        // 重命名临时文件为正式文件
+        // 重命名临时文件为正式文件（Linux rename 可原子覆盖同名目标，新旧后缀相同时直接替换）
         val renamed = File(pending.tempPath).renameTo(target)
-        // 重命名成功返回最终信息，失败时清理临时文件
-        return if (renamed) {
-            ImportedFont(target.absolutePath, pending.displayName)
-        } else {
+        if (!renamed) {
+            // 失败时旧字体仍在，只清理临时文件
             File(pending.tempPath).delete()
-            null
+            return null
         }
+        // 成功后清理其他旧正式字体（不同后缀的残留）与残留临时文件
+        dir.listFiles()?.forEach { file ->
+            val isOldFont = file.name.startsWith(FONT_FILE_PREFIX) && file.name != target.name
+            val isStalePending = file.name.startsWith(PENDING_FILE_PREFIX) && file.name != tempName
+            if (isOldFont || isStalePending) file.delete()
+        }
+        return ImportedFont(target.absolutePath, pending.displayName)
     }
 
     /** 放弃本次导入：删除临时文件，不影响已启用的字体 */
@@ -134,10 +134,15 @@ object FontManager {
         if (format != 4 && format != 12) return null  // 其余格式少见，不在此支持范围内
         // 固定样本 + 用户当前文案，去空白后逐字探测
         val probe = GLYPH_SAMPLE + (extraText?.filterNot { it.isWhitespace() } ?: "")
-        val missing = LinkedHashSet<Char>()  // 缺失字符，保持出现顺序并自动去重
-        probe.forEach { ch ->
-            val covered = if (format == 4) coversFormat4(bytes, sub, ch.code) else coversFormat12(bytes, sub, ch.code)
-            if (!covered) missing.add(ch)  // 字体自身没有该字形即记为缺失
+        // 按码点遍历：emoji/生僻字是代理对，按 UTF-16 Char 遍历会拆成两个孤立 surrogate，
+        // format4 必判"缺字"且提示串里显示乱码
+        val missing = LinkedHashSet<String>()  // 缺失字符，保持出现顺序并自动去重
+        var i = 0
+        while (i < probe.length) {
+            val cp = probe.codePointAt(i)
+            val covered = if (format == 4) coversFormat4(bytes, sub, cp) else coversFormat12(bytes, sub, cp)
+            if (!covered) missing.add(String(Character.toChars(cp)))  // 字体自身没有该字形即记为缺失
+            i += Character.charCount(cp)
         }
         if (missing.isEmpty()) return null  // 全覆盖时无需提示
         // 只取前六个样本，避免提示语过长
@@ -246,11 +251,16 @@ object FontManager {
     }
 
     /** 删除指定字体文件（恢复默认或清理失效配置时调用） */
-    fun deleteFont(path: String?) {
+    fun deleteFont(context: Context, path: String?) {
         // 空路径直接返回
         val file = path?.let { File(it) } ?: return
-        // 仅删除应用私有字体目录内的文件，避免误删
-        if (file.parentFile?.name == FONT_DIR) file.delete()
+        // 仅删除应用私有字体目录内的文件：按规范化路径校验，
+        // 任意路径下名为 fonts 的目录（如 /sdcard/fonts）不再能通过
+        val dir = fontDir(context)
+        val inside = runCatching {
+            file.canonicalPath.startsWith(dir.canonicalPath + File.separator)
+        }.getOrDefault(false)
+        if (inside) file.delete()
     }
 
     /** 字体存放目录，不存在时创建 */

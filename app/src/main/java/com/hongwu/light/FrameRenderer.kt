@@ -14,6 +14,7 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 // ==================== 常量配置区 ====================
 
@@ -34,6 +35,9 @@ private const val SHADOW_BLUR_RADIUS = 24f
 
 /** 投影阴影透明度 (0-255) */
 private const val SHADOW_ALPHA = 140
+
+/** 阴影离屏渲染的最大长边像素：阴影是低频内容，小图渲染再放大，内存降一到两个数量级且观感无损 */
+private const val SHADOW_RENDER_MAX_SIDE = 512f
 
 /** 主体图边缘羽化比例：边缘向内淡出的宽度占短边的比例 */
 private const val EDGE_FEATHER_RATIO = 0.07f
@@ -368,32 +372,31 @@ fun createFrame(
  * @return 合成后的相框图片 Bitmap
  */
 fun createGradientFrame(source: Bitmap, watermarkLines: List<String>, bgAlpha: Int = DEFAULT_BG_ALPHA, mainScale: Float = DEFAULT_MAIN_SCALE, rotation: Int = 0, caption: CaptionLine? = null, unifyWatermark: Boolean = false, customTypeface: Typeface? = null, watermark: WatermarkStyle = WatermarkStyle()): Bitmap {
-    // 若需要旋转，先得到旋转后的位图（90/270 会交换宽高）
-    val rotated = if (rotation % 360 == 0) source else rotateBitmap(source, rotation)
-
-    // 获取旋转后宽度
-    val W = rotated.width
-    // 获取旋转后高度
-    val H = rotated.height
+    // 旋转走画布变换/极小图旋转/着色器矩阵，不再整图复制一份 rotated（4096 导出省约 48MB 峰值内存）
+    val swap = rotation % 180 != 0
+    val W = if (swap) source.height else source.width
+    val H = if (swap) source.width else source.height
+    val scale = mainScale.coerceIn(0.1f, 1f)  // 公开 API 防御：极小值会让离屏位图尺寸为 0
 
     // 创建与旋转图同尺寸的画布 Bitmap
     val result = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
     // 创建 Canvas 用于绘制
     val canvas = Canvas(result)
 
+    // 不透明底：输出不再是半透明位图——JPG 压缩会隐式压到黑底、PNG 查看器底色各异，
+    // 铺黑底后预览/PNG/JPG 三者观感一致
+    canvas.drawColor(Color.BLACK)
+
     // ---------- 第1层：绘制模糊背景（铺满画布） ----------
-    drawBlurredBackground(canvas, rotated, W, H, bgAlpha)
+    drawBlurredBackground(canvas, source, W, H, bgAlpha, rotation)
 
     // ---------- 第2层：绘制主体图片 ----------
     // 按 mainScale 缩放，在画布中居中显示，带圆角和柔和投影
-    drawMainImage(canvas, rotated, W, H, mainScale)
+    drawMainImage(canvas, source, W, H, scale, rotation)
 
     // ---------- 第3层：绘制水印文字 ----------
-    // 在底部区域显示 EXIF 拍摄参数
-    drawWatermarkText(canvas, W, H, watermarkLines, mainScale, caption, unifyWatermark, customTypeface, watermark)
-
-    // 回收临时旋转图（若不是原图）
-    if (rotated !== source) rotated.recycle()
+    // 在底部区域显示 EXIF 拍摄参数（文字不受照片旋转影响）
+    drawWatermarkText(canvas, W, H, watermarkLines, scale, caption, unifyWatermark, customTypeface, watermark)
 
     // 返回合成后的图片
     return result
@@ -407,7 +410,30 @@ fun createGradientFrame(source: Bitmap, watermarkLines: List<String>, bgAlpha: I
 internal fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
     val matrix = Matrix()
     matrix.postRotate(degrees.toFloat())  // 设置旋转角度
-    return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    // 90° 倍数旋转无缩放，filter 传 false 避免无谓重采样
+    return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, degrees % 90 != 0)
+}
+
+/**
+ * 构造把原图带旋转（90° 倍数）映射进目标矩形的 BitmapShader：
+ * 先缩放到「旋转后的包围盒恰好等于矩形」，再绕缩放图自身中心旋转，最后把包围盒中心平移到矩形中心。
+ * 取代整图 rotateBitmap 副本，高分辨率导出省下一张源图大小的位图
+ */
+private fun rotatedShader(source: Bitmap, rect: RectF, rotation: Int): BitmapShader {
+    val shader = BitmapShader(source, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+    val swap = rotation % 180 != 0
+    // 旋转后宽高互换，缩放系数按互换前的源边反推
+    val scaleX = rect.width() / (if (swap) source.height else source.width)
+    val scaleY = rect.height() / (if (swap) source.width else source.height)
+    val matrix = Matrix()
+    matrix.setScale(scaleX, scaleY)
+    val pw = source.width * scaleX   // 缩放后（未旋转）的宽
+    val ph = source.height * scaleY  // 缩放后（未旋转）的高
+    if (rotation % 360 != 0) matrix.postRotate(rotation.toFloat(), pw / 2f, ph / 2f)
+    // 绕自身中心旋转后包围盒中心不变，把它平移到矩形中心
+    matrix.postTranslate(rect.centerX() - pw / 2f, rect.centerY() - ph / 2f)
+    shader.setLocalMatrix(matrix)
+    return shader
 }
 
 // ==================== 白色展框风格 ====================
@@ -424,12 +450,10 @@ internal fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
  */
 private fun createWhiteMountFrame(source: Bitmap, watermarkLines: List<String>, mainScale: Float, rotation: Int, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, watermark: WatermarkStyle = WatermarkStyle()): Bitmap {
-    // 若需要旋转，先得到旋转后的位图（90/270 会交换宽高）
-    val rotated = if (rotation % 360 == 0) source else rotateBitmap(source, rotation)
-
-    // 照片尺寸（展框不对照片做缩放，直接沿用旋转后的宽高）
-    val photoW = rotated.width.toFloat()  // 照片宽度
-    val photoH = rotated.height.toFloat()  // 照片高度
+    // 照片尺寸按旋转后的宽高计算（展框不对照片做缩放）；旋转由画布变换完成，不再整图复制
+    val swap = rotation % 180 != 0
+    val photoW = (if (swap) source.height else source.width).toFloat()  // 照片宽度
+    val photoH = (if (swap) source.width else source.height).toFloat()  // 照片高度
 
     // 以照片短边为留白基准，保证横图与竖图的边框厚度观感一致
     val shortSide = min(photoW, photoH)  // 照片短边长度
@@ -443,8 +467,8 @@ private fun createWhiteMountFrame(source: Bitmap, watermarkLines: List<String>, 
     val bandH = shortSide * MOUNT_BOTTOM_RATIO * padScale  // 底部文字带高度
 
     // 画布尺寸 = 照片尺寸 + 留白（因此输出宽高比与原图不同）
-    val W = (photoW + sidePad * 2f).toInt()  // 画布宽度
-    val H = (photoH + topPad + bandH).toInt()  // 画布高度
+    val W = (photoW + sidePad * 2f).roundToInt()  // 画布宽度（四舍五入，避免向下取整裁掉照片边缘）
+    val H = (photoH + topPad + bandH).roundToInt()  // 画布高度
 
     // 创建画布 Bitmap 并铺纯白底色
     val result = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
@@ -465,14 +489,15 @@ private fun createWhiteMountFrame(source: Bitmap, watermarkLines: List<String>, 
     )
 
     // 按原始分辨率绘制照片（不做缩放，保留全部细节，边缘为硬边）
+    // 旋转绕照片矩形中心进行：源图中心对齐矩形中心，转完恰好铺满矩形
     val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    canvas.drawBitmap(rotated, sidePad, topPad, paint)
+    canvas.save()
+    canvas.rotate(rotation.toFloat(), rect.centerX(), rect.centerY())
+    canvas.drawBitmap(source, rect.centerX() - source.width / 2f, rect.centerY() - source.height / 2f, paint)
+    canvas.restore()
 
     // 在底部文字带内绘制三行黑色文字
     drawMountWatermark(canvas, W, topPad + photoH, bandH, watermarkLines, caption, unifyWatermark, customTypeface, watermark)
-
-    // 回收临时旋转图（若不是原图）
-    if (rotated !== source) rotated.recycle()
 
     return result
 }
@@ -515,7 +540,7 @@ private fun drawMountWatermark(canvas: Canvas, W: Int, bandTop: Float, bandH: Fl
 
         // 字号比例：标题最大，日期文案与参数行次之，拍摄时间最小，保证层级一致
         val sizeRatio = when {
-            lines.size >= 4 -> MOUNT_FOUR_SIZE_RATIOS[i]  // 四行版式使用紧凑比例
+            lines.size >= 4 -> MOUNT_FOUR_SIZE_RATIOS[i.coerceAtMost(MOUNT_FOUR_SIZE_RATIOS.lastIndex)]  // 四行版式使用紧凑比例（行数越界时钳制防崩溃）
             isBrand -> MOUNT_TEXT1_SIZE_RATIO  // 标题行
             i == timeIndex -> MOUNT_TIME_SIZE_RATIO  // 拍摄时间行
             i == captionIndex || i == lastIndex -> MOUNT_TEXT3_SIZE_RATIO  // 日期文案/参数行
@@ -531,7 +556,7 @@ private fun drawMountWatermark(canvas: Canvas, W: Int, bandTop: Float, bandH: Fl
                 1 -> MOUNT_LINE2_POS  // 内容行
                 else -> MOUNT_LINE3_POS  // 末行
             }
-            else -> MOUNT_FOUR_POS_RATIOS[i]  // 四行版式
+            else -> MOUNT_FOUR_POS_RATIOS[i.coerceAtMost(MOUNT_FOUR_POS_RATIOS.lastIndex)]  // 四行版式
         }
 
         // 品牌行使用衬线粗斜体还原展框质感，标语与参数行跟随系统默认字体；
@@ -574,25 +599,31 @@ private fun drawMountWatermark(canvas: Canvas, W: Int, bandTop: Float, bandH: Fl
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
  */
 private fun createOverlayFrame(source: Bitmap, watermarkLines: List<String>, rotation: Int, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, watermark: WatermarkStyle = WatermarkStyle()): Bitmap {
-    // 若需要旋转，先得到旋转后的位图（90/270 会交换宽高）
-    val rotated = if (rotation % 360 == 0) source else rotateBitmap(source, rotation)
-
-    // 画布尺寸等于照片尺寸，输出与原图完全一致（无背景无边框）
-    val W = rotated.width  // 画布宽度
-    val H = rotated.height  // 画布高度
+    // 画布尺寸等于旋转后的照片尺寸，输出与原图完全一致（无背景无边框）；旋转由画布变换完成
+    val swap = rotation % 180 != 0
+    val W = if (swap) source.height else source.width  // 画布宽度
+    val H = if (swap) source.width else source.height  // 画布高度
 
     // 创建画布 Bitmap，并按 1:1 贴入照片避免二次缩放损失画质
     val result = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(result)
-    canvas.drawBitmap(rotated, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+    canvas.save()
+    canvas.rotate(rotation.toFloat(), W / 2f, H / 2f)
+    canvas.drawBitmap(source, (W - source.width) / 2f, (H - source.height) / 2f, Paint(Paint.FILTER_BITMAP_FLAG))
+    canvas.restore()
 
     // 照片之上直接绘制底部居中的白色文字
     drawStackedWatermark(canvas, W, H, watermarkLines, caption, unifyWatermark, customTypeface, watermark = watermark)
 
-    // 回收临时旋转图（若不是原图）
-    if (rotated !== source) rotated.recycle()
-
     return result
+}
+
+/**
+ * 水印画笔模板缓存：键为全部输入。手势期每帧绘制不再重复构造画笔/解析字体/设置投影；
+ * 模板永不被改动，调用方拿到副本后可自由改对齐与字号。预览（主线程）与导出（IO）并发访问，同一把锁保护
+ */
+private val stackedPaintsCache = object : LinkedHashMap<List<Any?>, List<Paint>>(16, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<List<Any?>, List<Paint>>): Boolean = size > 24
 }
 
 /**
@@ -604,6 +635,17 @@ private fun createOverlayFrame(source: Bitmap, watermarkLines: List<String>, rot
  * @param watermark 用户可调的水印样式（字号倍数与墨色），墨色自定义时投影按所选色亮度自动取舍
  */
 internal fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float, inkColor: Int, shadowColor: Int, watermark: WatermarkStyle = WatermarkStyle()): List<Paint> {
+    val key = listOf(lines, caption, unifyWatermark, customTypeface, shortSide, inkColor, shadowColor, watermark)
+    val templates = synchronized(stackedPaintsCache) {
+        stackedPaintsCache[key]
+            ?: buildStackedWatermarkPaints(lines, caption, unifyWatermark, customTypeface, shortSide, inkColor, shadowColor, watermark)
+                .also { stackedPaintsCache[key] = it }
+    }
+    // 副本交付：调用方的 textAlign/shrinkMarkToFit 改动不会污染缓存模板
+    return templates.map { Paint(it) }
+}
+
+private fun buildStackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float, inkColor: Int, shadowColor: Int, watermark: WatermarkStyle): List<Paint> {
     // 柔和基础字体：细体无衬线，导入字体存在时以导入字体为准
     val base = overlayBaseTypeface(customTypeface)
     // 统一风格时的共用字体（存在文案则套用其斜体/加粗）
@@ -646,12 +688,14 @@ internal fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, 
                 isBrand -> OVERLAY_TITLE_SPACING  // 标题行宽字距
                 else -> OVERLAY_TEXT_SPACING  // 其余行常规字距
             }
-            alpha = when {
+            val rowAlpha = when {
                 unifyWatermark -> OVERLAY_ALPHA_UNIFIED  // 统一风格：所有行同透明度
                 i == captionIndex -> OVERLAY_ALPHA_CAPTION  // 日期文案最实
                 isBrand -> OVERLAY_ALPHA_BRAND  // 标题行次之
                 else -> OVERLAY_ALPHA_SECONDARY  // 时间与参数行略淡
             }
+            // 自定义墨色自带透明度：与行透明度相乘而非整体覆盖，半透明墨色才真正生效
+            alpha = if (watermark.ink != null) Color.alpha(ink) * rowAlpha / 255 else rowAlpha
             // 柔和投影：照片亮暗不可控时靠晕染保证可读；投影完全透明则跳过（浅色底板无需投影）
             if (Color.alpha(shadow) > 0) {
                 setShadowLayer(shadowBlur, 0f, shadowOffset, shadow)
@@ -669,11 +713,12 @@ internal fun stackedWatermarkPaints(lines: List<String>, caption: CaptionLine?, 
  * @param watermark 用户可调的水印样式：字号倍数会影响量出的高度，必须与绘制端同源
  * @return 水印占用的像素高度；无文字时返回 0
  */
-internal fun measureStackedWatermarkHeight(H: Int, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float, watermark: WatermarkStyle = WatermarkStyle()): Float {
+internal fun measureStackedWatermarkHeight(H: Int, W: Int, lines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, shortSide: Float, watermark: WatermarkStyle = WatermarkStyle()): Float {
     if (lines.isEmpty()) return 0f  // 没有文字就不占位
     val bottomPad = shortSide * OVERLAY_BOTTOM_PAD_RATIO  // 文字区距底边的留白
     val lineGap = shortSide * OVERLAY_LINE_GAP_RATIO  // 行间距
     val paints = stackedWatermarkPaints(lines, caption, unifyWatermark, customTypeface, shortSide, Color.WHITE, Color.TRANSPARENT, watermark)
+    shrinkMarkToFit(paints, lines, W - bottomPad * 2f)  // 与绘制端同一套宽度适配，量出的高度才等于画出的高度
     var nextBottom = H - bottomPad  // 上一行（更靠下）的顶边位置
     for (i in paints.indices.reversed()) {
         if (lines[i].isEmpty()) continue  // 空行与绘制端同样跳过，不计入高度
@@ -703,6 +748,7 @@ internal fun drawStackedWatermark(canvas: Canvas, W: Int, H: Int, lines: List<St
     val bottomPad = shortSide * OVERLAY_BOTTOM_PAD_RATIO  // 文字区距底边的留白
     val lineGap = shortSide * OVERLAY_LINE_GAP_RATIO  // 行间距
     val paints = stackedWatermarkPaints(lines, caption, unifyWatermark, customTypeface, shortSide, inkColor, shadowColor, watermark)
+    shrinkMarkToFit(paints, lines, W - bottomPad * 2f)  // 超长行整块等比缩小，不再画出画布被裁掉尾字
 
     // 自底向上排布：末行贴住底部留白，其余行按各自行高依次上移
     var nextBottom = H - bottomPad  // 上一行（更靠下）的顶边位置
@@ -768,19 +814,17 @@ fun createStyleThumb(source: Bitmap, style: FrameStyle, watermarkLines: List<Str
  * @param customTypeface 用户导入的字体，null 表示使用系统字体
  */
 private fun createDarkPlateFrame(source: Bitmap, watermarkLines: List<String>, mainScale: Float, rotation: Int, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, watermark: WatermarkStyle = WatermarkStyle()): Bitmap {
-    // 若需要旋转，先得到旋转后的位图（90/270 会交换宽高）
-    val rotated = if (rotation % 360 == 0) source else rotateBitmap(source, rotation)
-
-    // 画布尺寸等于旋转后的原图尺寸
-    val W = rotated.width  // 画布宽度
-    val H = rotated.height  // 画布高度
+    // 画布尺寸等于旋转后的原图尺寸；旋转由着色器矩阵完成，不再整图复制
+    val swap = rotation % 180 != 0
+    val W = if (swap) source.height else source.width  // 画布宽度
+    val H = if (swap) source.width else source.height  // 画布高度
 
     // 创建画布 Bitmap
     val result = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(result)
 
     // 背景层：取照片平均色并压暗到目标亮度，使底板色调跟随照片
-    canvas.drawColor(darkenToTargetLuma(averageColor(rotated), DARK_TARGET_LUMA))
+    canvas.drawColor(darkenToTargetLuma(averageColor(source), DARK_TARGET_LUMA))  // 均色与旋转无关，直接用源图
 
     // 以画布短边为留白基准，与白框一致，保证横图与竖图的留白观感相同
     val shortSide = min(W.toFloat(), H.toFloat())  // 画布短边长度
@@ -816,13 +860,10 @@ private fun createDarkPlateFrame(source: Bitmap, watermarkLines: List<String>, m
     )
 
     // 绘制圆角照片（整图等比缩放后贴入，直接画在主画布，不做边缘羽化）
-    drawRoundedImage(canvas, rotated, rect, cornerRadius)
+    drawRoundedImage(canvas, source, rect, cornerRadius, rotation)
 
     // 在照片下方的文字带内绘制两行浅色文字
     drawPlateWatermark(canvas, W, H, topPad + photoH, watermarkLines, caption, unifyWatermark, customTypeface, watermark)
-
-    // 回收临时旋转图（若不是原图）
-    if (rotated !== source) rotated.recycle()
 
     return result
 }
@@ -831,17 +872,12 @@ private fun createDarkPlateFrame(source: Bitmap, watermarkLines: List<String>, m
  * 绘制圆角照片：用 BitmapShader 把原图完整映射到圆角矩形，不做羽化
  * 着色器坐标需先缩放再平移到矩形原点，否则原图会从画布原点开始取样导致画面被截取
  */
-private fun drawRoundedImage(canvas: Canvas, source: Bitmap, rect: RectF, cornerRadius: Float) {
-    // 创建画笔并开启抗锯齿
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    // 用原图做着色器，边缘裁切不外铺
-    val shader = BitmapShader(source, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-    // 映射矩阵：先把原图缩放到目标矩形尺寸，再平移使原图左上角与矩形左上角重合
-    val matrix = Matrix()
-    matrix.setScale(rect.width() / source.width, rect.height() / source.height)  // 缩放
-    matrix.postTranslate(rect.left, rect.top)  // 平移对齐矩形原点
-    shader.setLocalMatrix(matrix)
-    paint.shader = shader
+private fun drawRoundedImage(canvas: Canvas, source: Bitmap, rect: RectF, cornerRadius: Float, rotation: Int = 0) {
+    // 抗锯齿只管几何边缘；BitmapShader 的采样质量由 FILTER_BITMAP_FLAG 控制，
+    // 不开的话全分辨率照片缩进圆角矩形时细纹理会出锯齿/摩尔纹
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    // 着色器矩阵含旋转与缩放，边缘裁切不外铺
+    paint.shader = rotatedShader(source, rect, rotation)
     // 绘制圆角矩形，一次成型无需离屏位图
     canvas.drawRoundRect(rect, cornerRadius, cornerRadius, paint)
 }
@@ -886,7 +922,7 @@ private fun drawPlateWatermark(canvas: Canvas, W: Int, H: Int, photoBottom: Floa
     val modelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.LEFT  // 分段左对齐
         typeface = if (unifyWatermark) unified else customTypeface ?: Typeface.DEFAULT  // 统一字体或系统默认字体
-        color = DARK_TEXT_BRAND_COLOR  // 与品牌同色
+        color = watermark.inkOr(DARK_TEXT_BRAND_COLOR)  // 与品牌同色；自定义墨色时同样响应，避免一行字两种颜色
         textSize = brandPaint.textSize  // 同字号
     }
 
@@ -952,17 +988,17 @@ private fun drawPlateWatermark(canvas: Canvas, W: Int, H: Int, photoBottom: Floa
 private fun averageColor(source: Bitmap): Int {
     // 等比缩小到固定小尺寸，缩放过程本身即是一次面积平均
     val small = Bitmap.createScaledBitmap(source, DARK_AVG_SAMPLE_SIZE, DARK_AVG_SAMPLE_SIZE, true)
+    // 一次批量读取全部像素，避免 1024 次 getPixel 的 JNI 往返
+    val pixels = IntArray(DARK_AVG_SAMPLE_SIZE * DARK_AVG_SAMPLE_SIZE)
+    small.getPixels(pixels, 0, DARK_AVG_SAMPLE_SIZE, 0, 0, DARK_AVG_SAMPLE_SIZE, DARK_AVG_SAMPLE_SIZE)
     var r = 0L  // 红通道累加
     var g = 0L  // 绿通道累加
     var b = 0L  // 蓝通道累加
     // 累加全部像素
-    for (y in 0 until DARK_AVG_SAMPLE_SIZE) {
-        for (x in 0 until DARK_AVG_SAMPLE_SIZE) {
-            val c = small.getPixel(x, y)  // 读取像素
-            r += Color.red(c)  // 累加红
-            g += Color.green(c)  // 累加绿
-            b += Color.blue(c)  // 累加蓝
-        }
+    for (c in pixels) {
+        r += Color.red(c)  // 累加红
+        g += Color.green(c)  // 累加绿
+        b += Color.blue(c)  // 累加蓝
     }
     // 回收临时小图
     if (small !== source) small.recycle()
@@ -1000,13 +1036,19 @@ private fun darkenToTargetLuma(color: Int, targetLuma: Int): Int {
  * @param H 画布高度
  * @param bgAlpha 背景透明度 (0-255)
  */
-private fun drawBlurredBackground(canvas: Canvas, source: Bitmap, W: Int, H: Int, bgAlpha: Int) {
-    // 降采样尺寸按画布长边归一，横图竖图、缩略图与原图的虚化强度才一致
-    val longSide = max(W, H)                                                      // 画布长边
-    val smallW = (W * BG_BLUR_SAMPLES / longSide).coerceAtLeast(1)                // 采样图宽（保住画幅宽高比）
-    val smallH = (H * BG_BLUR_SAMPLES / longSide).coerceAtLeast(1)                // 采样图高
+private fun drawBlurredBackground(canvas: Canvas, source: Bitmap, W: Int, H: Int, bgAlpha: Int, rotation: Int = 0) {
+    // 降采样尺寸按源图自身朝向归一，旋转后小图宽高比恰好与画布一致
+    val srcLong = max(source.width, source.height)                                // 源图长边
+    val smallW = (source.width * BG_BLUR_SAMPLES / srcLong).coerceAtLeast(1)      // 采样图宽（保住画幅宽高比）
+    val smallH = (source.height * BG_BLUR_SAMPLES / srcLong).coerceAtLeast(1)     // 采样图高
     // filter=true 让缩小时做面积平均，这一步已经把细节抹平了，放大只需双线性插值摊成连续色块
-    val small = Bitmap.createScaledBitmap(source, smallW, smallH, true)
+    var small = Bitmap.createScaledBitmap(source, smallW, smallH, true)
+    // 旋转几百像素的极小图成本可忽略，远比整图旋转副本便宜
+    if (rotation % 360 != 0) {
+        val rotated = rotateBitmap(small, rotation)
+        if (rotated !== small) small.recycle()
+        small = rotated
+    }
     // FILTER_BITMAP_FLAG 必须开：否则极小图放大绘制会得到硬边马赛克而不是虚化
     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     paint.alpha = bgAlpha                                                         // 背景整体半透明，压住亮度
@@ -1023,9 +1065,9 @@ private fun drawBlurredBackground(canvas: Canvas, source: Bitmap, W: Int, H: Int
  * @param H 画布高度（= 原图高度）
  * @param mainScale 主体图缩放比例 (0-1)
  */
-private fun drawMainImage(canvas: Canvas, source: Bitmap, W: Int, H: Int, mainScale: Float) {
-    // 创建画笔，开启抗锯齿
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+private fun drawMainImage(canvas: Canvas, source: Bitmap, W: Int, H: Int, mainScale: Float, rotation: Int = 0) {
+    // 抗锯齿 + 双线性过滤：BitmapShader 缩放绘制不开 FILTER_BITMAP_FLAG 会出摩尔纹
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
     // 计算主体图尺寸：原图 × mainScale
     val mainW = (W * mainScale).toFloat()  // 主体图宽度 = 画布宽 × mainScale
@@ -1045,19 +1087,13 @@ private fun drawMainImage(canvas: Canvas, source: Bitmap, W: Int, H: Int, mainSc
     drawDropShadow(canvas, rect, cornerRadius)
 
     // 步骤2：在离屏 Bitmap 上绘制圆角主体图 + 边缘羽化
-    val layerW = mainW.toInt()
-    val layerH = mainH.toInt()
+    val layerW = mainW.toInt().coerceAtLeast(1)  // 防御极小 mainScale 产生 0 尺寸位图
+    val layerH = mainH.toInt().coerceAtLeast(1)
     val layerBmp = Bitmap.createBitmap(layerW, layerH, Bitmap.Config.ARGB_8888)
     val layerCanvas = Canvas(layerBmp)
 
-    // 2a: 用 BitmapShader 绘制圆角矩形图片
-    val shader = BitmapShader(source, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
-    val matrix = Matrix()
-    val scaleX = mainW / source.width
-    val scaleY = mainH / source.height
-    matrix.setScale(scaleX, scaleY)
-    shader.setLocalMatrix(matrix)
-    paint.shader = shader
+    // 2a: 用 BitmapShader 绘制圆角矩形图片（矩阵含旋转；离屏画布坐标从 0 起，矩形取原点）
+    paint.shader = rotatedShader(source, RectF(0f, 0f, mainW, mainH), rotation)
 
     val localRect = RectF(0f, 0f, mainW, mainH)
     layerCanvas.drawRoundRect(localRect, cornerRadius, cornerRadius, paint)
@@ -1099,33 +1135,37 @@ private fun drawDropShadow(
     val shadowW = rect.width().toInt() + padding * 2  // 阴影 Bitmap 宽度
     val shadowH = rect.height().toInt() + padding * 2  // 阴影 Bitmap 高度
 
-    // 创建离屏 Bitmap 用于绘制阴影
-    val shadowBmp = Bitmap.createBitmap(shadowW, shadowH, Bitmap.Config.ARGB_8888)
+    // 阴影是低频内容：按缩放因子离屏渲染再放大回原尺寸，观感无损，
+    // 4096 照片的阴影位图从约 80MB 降到约 1MB，模糊计算量也同比下降
+    val s = min(1f, SHADOW_RENDER_MAX_SIDE / max(shadowW, shadowH).toFloat())
+    val bmpW = (shadowW * s).toInt().coerceAtLeast(1)
+    val bmpH = (shadowH * s).toInt().coerceAtLeast(1)
+    val shadowBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
     val shadowCanvas = Canvas(shadowBmp)  // 创建离屏画布
 
     // 创建阴影画笔，设置模糊效果
     val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(alpha, 0, 0, 0)  // 半透明黑色
-        maskFilter = BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL)  // 高斯模糊
+        maskFilter = BlurMaskFilter((blur * s).coerceAtLeast(0.5f), BlurMaskFilter.Blur.NORMAL)  // 模糊半径同比例缩小
     }
 
     // 在离屏画布中心绘制圆角矩形（作为阴影形状）
     val localRect = RectF(
-        padding.toFloat(),  // 左边距
-        padding.toFloat(),  // 上边距
-        padding + rect.width(),  // 右边距
-        padding + rect.height()  // 下边距
+        padding * s,  // 左边距
+        padding * s,  // 上边距
+        (padding + rect.width()) * s,  // 右边距
+        (padding + rect.height()) * s  // 下边距
     )
-    shadowCanvas.drawRoundRect(localRect, cornerRadius, cornerRadius, shadowPaint)
+    shadowCanvas.drawRoundRect(localRect, cornerRadius * s, cornerRadius * s, shadowPaint)
 
     // 将阴影绘制到主画布（带 Y 轴偏移，模拟光源从上方照射）
-    val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG)  // 创建绘制画笔
+    val drawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)  // 放大回原尺寸需双线性过滤
     canvas.save()  // 保存画布状态
     canvas.translate(
         rect.left - padding,  // X 轴对齐到主体图左边
         rect.top - padding + offsetY  // Y 轴对齐并向下偏移
     )
-    canvas.drawBitmap(shadowBmp, 0f, 0f, drawPaint)  // 绘制阴影 Bitmap
+    canvas.drawBitmap(shadowBmp, null, RectF(0f, 0f, shadowW.toFloat(), shadowH.toFloat()), drawPaint)  // 放大回原尺寸
     canvas.restore()  // 恢复画布状态
     shadowBmp.recycle()  // 回收阴影 Bitmap
 }
@@ -1146,13 +1186,6 @@ private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String
     // 统一风格时的共用字体（存在文案则套用其斜体/加粗）
     val unified = unifiedTypeface(caption, customTypeface)
 
-    // 创建文字画笔
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textAlign = Paint.Align.CENTER  // 文字居中对齐
-        typeface = Typeface.DEFAULT  // 跟随系统默认字体
-        setShadowLayer(2f, 0f, 1f, Color.argb(100, 0, 0, 0))  // 添加文字阴影增强可读性
-    }
-
     // 计算主体图底边位置（与 drawMainImage 保持一致）
     val mainH = (H * mainScale).toFloat()  // 主体图高度
     val mainBottom = (H - mainH) / 2f + mainH  // 主体图底边 Y 坐标
@@ -1161,6 +1194,14 @@ private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String
     val borderH = H - mainBottom  // 边框区域高度
     val borderCenterY = mainBottom + borderH / 2f  // 边框区域垂直中心
     val centerX = W / 2f  // 画布水平中心 X 坐标
+
+    // 文字投影随边框高度等比：固定 2px 在 4096 导出下等于没有投影
+    val shadowBlur = (borderH * 0.02f).coerceAtLeast(1f)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER  // 文字居中对齐
+        typeface = Typeface.DEFAULT  // 跟随系统默认字体
+        setShadowLayer(shadowBlur, 0f, shadowBlur / 2f, Color.argb(100, 0, 0, 0))
+    }
 
     if (lines.size == 1) {
         // 单行水印：在边框区域垂直居中；若该行是日期文案则应用自定义格式
@@ -1173,8 +1214,11 @@ private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String
         }
         paint.textSize = watermark.sizeOf(borderH * 0.3f, captionStyle?.sizeScale ?: 1f)  // 字号：边框高度的 30%，再叠全局倍数与文案行倍数
         paint.color = watermark.inkOr(Color.WHITE)  // 白色文字（自定义墨色时替换）
-        paint.alpha = 200  // 稍微透明
-        val textY = borderCenterY + paint.textSize * 0.3f  // 文字基线修正
+        // 自定义墨色自带透明度：与行透明度相乘而非整体覆盖
+        paint.alpha = if (watermark.ink != null) Color.alpha(watermark.ink) * 200 / 255 else 200
+        // 用字体度量居中，与多行分支同一套公式，不同字体下不再偏移
+        val fm = paint.fontMetrics
+        val textY = borderCenterY - (fm.ascent + fm.descent) / 2f
         canvas.drawText(lines[0], centerX, textY, paint)  // 绘制文字
     } else {
         // 双行/三行水印：第1行标题，第2行参数/日期文案，第3行（可选）单独成行的拍摄时间
@@ -1188,6 +1232,8 @@ private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String
 
         // 逐行绘制，日期文案行按用户设置应用字体格式
         lines.forEachIndexed { index, line ->
+            // 公开 API 可能传入超出版式的行数：下标钳制防数组越界
+            val row = index.coerceAtMost(sizeRatios.lastIndex)
             val rowStyle = caption?.takeIf { it.text == line }?.style  // 该行是否为日期文案
             paint.typeface = when {
                 unifyWatermark -> unified  // 统一风格：所有行共用字体
@@ -1195,12 +1241,13 @@ private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String
                 customTypeface != null -> customTypeface  // 其他行使用导入字体
                 else -> Typeface.DEFAULT  // 系统默认字体
             }
-            paint.textSize = watermark.sizeOf(borderH * sizeRatios[index], rowStyle?.sizeScale ?: 1f)  // 字号按边框高度计算，再叠全局倍数
+            paint.textSize = watermark.sizeOf(borderH * sizeRatios[row], rowStyle?.sizeScale ?: 1f)  // 字号按边框高度计算，再叠全局倍数
             paint.color = watermark.inkOr(Color.WHITE)  // 白色文字（自定义墨色时替换）
-            paint.alpha = if (unifyWatermark) 240 else alphas[index]  // 统一风格时所有行同透明度
+            val rowAlpha = if (unifyWatermark) 240 else alphas[row.coerceAtMost(alphas.lastIndex)]  // 统一风格时所有行同透明度
+            paint.alpha = if (watermark.ink != null) Color.alpha(watermark.ink) * rowAlpha / 255 else rowAlpha
             // 用字体度量把行的视觉中心对齐到目标位置，避免不同字号下基线偏差
             val fm = paint.fontMetrics  // 字体度量
-            val textY = borderCenterY + borderH * posOffsets[index] - (fm.ascent + fm.descent) / 2f  // 该行基线 Y 坐标
+            val textY = borderCenterY + borderH * posOffsets[row.coerceAtMost(posOffsets.lastIndex)] - (fm.ascent + fm.descent) / 2f  // 该行基线 Y 坐标
             canvas.drawText(line, centerX, textY, paint)  // 绘制该行文字
         }
     }
@@ -1209,4 +1256,3 @@ private fun drawWatermarkText(canvas: Canvas, W: Int, H: Int, lines: List<String
 // ==================== 图片保存见 ImageSaver.kt ====================
 // saveComposedImage / saveToGallery / saveToTreeDir / ExportFormat 已拆分至独立文件，
 // 本文件只负责相框合成渲染。
-

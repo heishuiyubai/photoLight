@@ -4,8 +4,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
+import android.graphics.ColorSpace
 import android.net.Uri
 import android.util.Log
+import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.max
@@ -58,8 +61,8 @@ fun loadBitmapFromUriBlocking(
 /** ARGB_8888 每像素字节数，用于估算解出来的位图要吃多少内存 */
 private const val BYTES_PER_PIXEL = 4L
 
-/** 按 2 的幂逐次加倍采样率，直到估算位图落进预算；采样率不会超过长边本身，所以最坏也只是解出一两个像素 */
-private fun fitSampleToBudget(longSide: Int, shortSide: Int, sample: Int, maxBytes: Long): Int {
+/** 按 2 的幂逐次加倍采样率，直到估算位图落进预算；采样率不会超过长边本身，所以最坏也只是解出一两个像素（internal 供 JVM 单测） */
+internal fun fitSampleToBudget(longSide: Int, shortSide: Int, sample: Int, maxBytes: Long): Int {
     var s = sample                                              // 当前采样率
     while (longSide / s * (shortSide / s).toLong() * BYTES_PER_PIXEL > maxBytes && s < longSide) s *= 2  // 超预算就再粗一档
     return s
@@ -72,13 +75,15 @@ private fun decodeWithImageDecoder(context: Context, uri: Uri, targetSize: Int, 
         // 关键：项目渲染管线用软件 Canvas 离屏合成，硬件位图无法 drawBitmap 进软件 Canvas，
         // 也不允许 recycle()，必须显式回退为软件内存位图（ImageDecoder 新设备默认 HARDWARE）
         decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE)
+        // 直接产出 sRGB 8888：广色域/HDR 源默认会解出 RGBA_F16（8B/px），再 copy 转 8888 瞬时双份内存；
+        // 指定目标色彩空间后一步到位，预算估算（4B/px）也恢复准确
+        decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
         val side = max(info.size.width, info.size.height)
         val other = min(info.size.width, info.size.height)      // 短边，只用来估内存，与方向无关
         val sample = fitSampleToBudget(side, other, powerOfTwoSample(side, targetSize, capToTarget), maxBytes)
         if (sample > 1) decoder.setTargetSampleSize(sample)
     }
-    // HDR/广色域图片软件解码可能产出 RGBA_F16，转回 8888：
-    // 与原 BitmapFactory 管线行为一致，且内存减半
+    // 防御分支：已指定 sRGB 目标色彩空间，正常不会再产出 F16；个别实现仍给出时转回 8888
     if (decoded.config == Bitmap.Config.RGBA_F16) {
         val converted = decoded.copy(Bitmap.Config.ARGB_8888, false)
         decoded.recycle()
@@ -88,25 +93,45 @@ private fun decodeWithImageDecoder(context: Context, uri: Uri, targetSize: Int, 
     }
 } catch (e: Exception) {
     null  // 解码失败（如流损坏）时回退 BitmapFactory 路径
+} catch (e: OutOfMemoryError) {
+    // OOM 也回退 BitmapFactory 采样兜底：它按预算采样，可能用更小内存解得出来
+    Log.w("ImageLoader", "ImageDecoder 内存不足，尝试采样兜底", e)
+    null
 }
 
 /** BitmapFactory 兜底路径：保持原有两次解码（先探边界再采样）的流程 */
-private fun decodeWithBitmapFactory(context: Context, uri: Uri, targetSize: Int, capToTarget: Boolean, maxBytes: Long = Long.MAX_VALUE): Bitmap? = try {
-    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    context.contentResolver.openInputStream(uri)?.use {
-        BitmapFactory.decodeStream(it, null, opts)
-    }
+private fun decodeWithBitmapFactory(context: Context, uri: Uri, targetSize: Int, capToTarget: Boolean, maxBytes: Long = Long.MAX_VALUE): Bitmap? {
+    return try {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, opts)
+        }
 
-    val side = max(opts.outHeight, opts.outWidth)               // 编码长边
-    val other = min(opts.outHeight, opts.outWidth)              // 编码短边，只用来估内存
-    val sample = fitSampleToBudget(side, other, powerOfTwoSample(side, targetSize, capToTarget), maxBytes)
-    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-    context.contentResolver.openInputStream(uri)?.use {
-        BitmapFactory.decodeStream(it, null, decodeOpts)
+        val side = max(opts.outHeight, opts.outWidth)               // 编码长边
+        val other = min(opts.outHeight, opts.outWidth)              // 编码短边，只用来估内存
+        // 边界探测失败（-1）时采样率无法估算，宁可放弃也不无预算全尺寸解码
+        if (side <= 0 || other <= 0) return null
+        val sample = fitSampleToBudget(side, other, powerOfTwoSample(side, targetSize, capToTarget), maxBytes)
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        val decoded = context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: return null
+        // 兜底路径同样纠正 EXIF 方向：ImageDecoder 主路径自动纠正，这里不补的话竖拍照片回退时会横置
+        val degrees = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { ExifInterface(it).rotationDegrees } ?: 0
+        }.getOrDefault(0)
+        if (degrees != 0) {
+            val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, false)
+            if (rotated !== decoded) decoded.recycle()
+            rotated
+        } else {
+            decoded
+        }
+    } catch (e: Exception) {
+        Log.w("ImageLoader", "BitmapFactory 兜底解码失败", e)
+        null
     }
-} catch (e: Exception) {
-    Log.w("ImageLoader", "BitmapFactory 兜底解码失败", e)
-    null
 }
 
 /**
@@ -114,7 +139,7 @@ private fun decodeWithBitmapFactory(context: Context, uri: Uri, targetSize: Int,
  * capToTarget=false：长边不超过 targetSize 返回 1，否则取满足 长边/采样 ≥ targetSize 的最大 2 的幂（结果在 [target, 2×target)）
  * capToTarget=true：取满足 长边/采样 ≤ targetSize 的最小 2 的幂（结果保证 ≤ target，避免超大图撑爆内存）
  */
-private fun powerOfTwoSample(longSide: Int, targetSize: Int, capToTarget: Boolean): Int {
+internal fun powerOfTwoSample(longSide: Int, targetSize: Int, capToTarget: Boolean): Int {
     if (capToTarget) {
         var sample = 1
         while (longSide / sample > targetSize) sample *= 2

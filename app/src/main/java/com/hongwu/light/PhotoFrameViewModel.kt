@@ -4,16 +4,23 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Typeface
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -103,6 +110,11 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
 
     private var renderJob: Job? = null  // 渲染任务：新渲染启动前取消旧任务
     private var inputDebounceJob: Job? = null  // 文本输入防抖任务（自定义水印 / 日期文案）
+    private var pickJob: Job? = null  // 选图任务：新选图先取消旧任务并等待，避免并发解码互踩与位图泄漏
+    private var rotateJob: Job? = null  // 旋转任务：串行烘焙，避免并发旋转互踩
+    private var saveJob: Job? = null  // 导出任务：相框与拼图共用，导出期间禁止重入
+    private var collageExifJob: Job? = null  // 主图 EXIF 读取：只保留最后一次
+    private var replaceJob: Job? = null  // 单格换图：与批量导入独立，互不打断
     private var exifInfo: ShotInfo = ShotInfo()  // 缓存的 EXIF 信息，切换风格时无需重新读取
     private var customTypeface: Typeface? = null  // 已导入字体对应的 Typeface，null 表示系统字体
 
@@ -110,10 +122,21 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     private var restoreJob: Job? = null
 
     /**
-     * 正在导出的位图：保存期间 scheduleRecycle 跳过它，
-     * 避免用户在压缩过程中改动参数触发重渲染、把仍在写入的位图回收导致崩溃
+     * 正在被导出引用的位图：scheduleRecycle 与 onCleared 都跳过它们，
+     * 导出结束后统一解除保护；已不被界面引用的补一次延迟回收。
+     * 取代旧的单槽 savingBitmap：拼图导出会同时引用多张预览位图，
+     * 导出期间删图/换图/切版式触发的回收不能动它们
      */
-    private var savingBitmap: Bitmap? = null
+    private val exportProtected = mutableSetOf<Bitmap>()
+
+    /** 已消费的外部 intent 内容键：onCreate 重放（旋转/进程重建）按它去重 */
+    private var consumedIntentKey: String? = null
+
+    /** 兜底防线：未捕获异常不再击穿进程，转为失败提示并复位加载态 */
+    private val crashGuard = CoroutineExceptionHandler { _, e ->
+        Log.e("PhotoFrameVM", "未捕获异常", e)
+        _uiState.update { it.copy(isLoading = false, messageResId = R.string.operation_failed, messageArgs = emptyList()) }
+    }
 
     /** 拼图主图（0 号槽位）的 EXIF：水印行与日期文案都取自主图 */
     private var collageExif: ShotInfo = ShotInfo()
@@ -126,6 +149,28 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
      * 按下即选中是拼图页跟手的前提，等双击判定出来时选中格早已变成被双击的那格，只能提前把上一格记下来
      */
     private var collagePrevSlot: Int? = null
+
+    /**
+     * 拼图水印派生状态：只在水印相关输入变化时重算（含 Paint 文本度量）。
+     * 手势帧只改 zoom/pan/rotation，不在键里，拖动/捏合不再逐帧重算水印——
+     * 取代旧版在组合期直接调 collageWatermark() 的每帧全量度量。
+     * 声明放在全部字段之后：初始值计算要读 collageExif/customTypeface，先于它们初始化会读到空值
+     */
+    val collageWatermark: StateFlow<CollageWatermark> = _uiState
+        .map { s ->
+            listOf(
+                s.style, s.customWatermark, s.showShotTime, s.dayCountEnabled,
+                s.captionPresets, s.captionPresetIndex, s.unifyStyleEnabled, s.unifyStyles,
+                s.watermarkScale, s.watermarkInk, s.customFontPath, s.collageExifStamp,
+                s.collageMarkPosition, s.collagePhotoMarkEnabled, s.collagePhotoMarkPosition,
+                s.collagePhotoMarkScale, s.collagePhotoMarkInk, s.collageRatio,
+                // 逐格只取水印相关字段：手势改 zoom/pan 不触发重算
+                s.collagePhotos.map { p -> listOf(p.slot, p.uri, p.markText, p.info) }
+            )
+        }
+        .distinctUntilChanged()
+        .map { computeCollageWatermark() }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, computeCollageWatermark())
 
     init {
         // 偏好读取、字体解析、SAF 授权查询都是磁盘/ binder IO，
@@ -221,23 +266,27 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 用户选定自定义保存目录：申请持久化授权并写入偏好 */
     fun onSaveDirPicked(uri: Uri) {
         val app = getApplication<Application>()
-        AppPrefs.takePermission(app, uri)  // 申请重启后仍可写的持久化授权
-        AppPrefs.saveTreeUri(app, uri)  // 保存目录设置
-        _uiState.update {
-            it.copy(
-                saveTreeUri = uri,  // 新目录
-                saveDirLabel = describeTreeUri(app, uri),  // 可读路径
-                saveDirGranted = AppPrefs.hasPermission(app, uri)  // 授权结果
-            )
+        // 授权申请/查询是 binder IPC，目录描述也要查文档树，全部放 IO，状态回写留在主线程
+        viewModelScope.launch {
+            val (label, granted) = withContext(Dispatchers.IO) {
+                AppPrefs.takePermission(app, uri)  // 申请重启后仍可写的持久化授权
+                AppPrefs.saveTreeUri(app, uri)  // 保存目录设置
+                describeTreeUri(app, uri) to AppPrefs.hasPermission(app, uri)
+            }
+            _uiState.update { it.copy(saveTreeUri = uri, saveDirLabel = label, saveDirGranted = granted) }
         }
     }
 
     /** 清除自定义目录设置，恢复为保存到系统相册 */
     fun onResetSaveDir() {
         val app = getApplication<Application>()
-        _uiState.value.saveTreeUri?.let { AppPrefs.releasePermission(app, it) }  // 释放持久化授权
-        AppPrefs.saveTreeUri(app, null)  // 清空偏好
-        _uiState.update { it.copy(saveTreeUri = null, saveDirLabel = "", saveDirGranted = true) }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                _uiState.value.saveTreeUri?.let { AppPrefs.releasePermission(app, it) }  // 释放持久化授权（binder）
+                AppPrefs.saveTreeUri(app, null)  // 清空偏好
+            }
+            _uiState.update { it.copy(saveTreeUri = null, saveDirLabel = "", saveDirGranted = true) }
+        }
     }
 
     /** 修改导出文件名前缀：原样持久化用户输入，非法字符在拼文件名时才过滤，便于用户看清自己写了什么 */
@@ -252,14 +301,17 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         val app = getApplication<Application>()
         // 同一张图片已在画布上时跳过：外部"打开方式"重复投递、旋转重建都会再给一次 uri
         if (_uiState.value.imageUri == uri && _uiState.value.originalBitmap?.isRecycled == false) return
-        viewModelScope.launch {
+        val previous = pickJob
+        pickJob = viewModelScope.launch(crashGuard) {
+            previous?.cancelAndJoin()  // 等上一次选图结束：快速连选两张时并发协程会互踩结果并泄漏位图
             _uiState.update { it.copy(isLoading = true) }
 
             // 等待启动期偏好/字体恢复完成，避免按默认设置渲染首帧后再返工
             restoreJob?.join()
 
-            // 取消进行中的渲染/防抖任务并等待其结束，避免旧任务继续操作即将回收的位图
+            // 取消进行中的渲染/旋转/防抖任务并等待其结束，避免旧任务继续操作即将回收的位图
             renderJob?.cancelAndJoin()
+            rotateJob?.cancelAndJoin()
             inputDebounceJob?.cancel()
 
             // 先解除旧位图引用，再延迟回收，避免其仍在当前帧被绘制时就被回收
@@ -280,10 +332,23 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
             exifInfo = withContext(Dispatchers.IO) { readExifInfo(app, uri) }
             _uiState.update { it.copy(originalBitmap = bmp, imageUri = uri) }
 
-            // 合成相框并显示（同时生成各风格缩略图）
-            composeAndShow(bmp, resolveWatermark(_uiState.value.style), resolveCaption(), isUnified(_uiState.value.style), customTypeface, refreshThumbs = true)
+            // 初始合成也登记进 renderJob：后续旋转/参数变化能统一取消它，避免旧结果覆盖新结果
+            reRenderFrame(refreshThumbs = true)
+            renderJob?.join()  // 等合成完成再关加载提示
             _uiState.update { it.copy(isLoading = false) }
         }
+    }
+
+    /**
+     * 消费外部"打开方式/分享"图片：replay（旋转/进程重建后的 onCreate 重放）按内容去重，
+     * 避免顶掉用户已在应用内另选的图或重置拼图版式；新分享（onNewIntent）始终处理
+     */
+    fun consumeIncoming(uris: List<Uri>, replay: Boolean) {
+        if (uris.isEmpty()) return
+        val key = uris.joinToString("|")
+        if (replay && key == consumedIntentKey) return
+        consumedIntentKey = key
+        if (uris.size == 1) onImagePicked(uris.first()) else openCollageWith(uris)
     }
 
     /**
@@ -292,9 +357,24 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
      */
     fun rotate() {
         val cur = _uiState.value.originalBitmap ?: return
-        viewModelScope.launch {
+        val previous = rotateJob
+        rotateJob = viewModelScope.launch(crashGuard) {
+            previous?.cancelAndJoin()  // 串行烘焙：并发旋转会互相覆盖且泄漏位图
             renderJob?.cancelAndJoin()  // 等当前渲染结束，避免其仍在使用即将被替换的旧原图
-            val rotated = withContext(Dispatchers.IO) { rotateBaked(cur, 90) }
+            // 上次旋转可能烘焙失败留下了未烘焙角度，这次一并烘焙，避免角度丢失导致预览与导出差 90°
+            val degrees = (90 + _uiState.value.rotation) % 360
+            if (degrees == 0) {
+                // 累计恰好满一圈：无需动位图，清掉未烘焙角度即可
+                _uiState.update { it.copy(rotation = 0, totalRotation = (it.totalRotation + 90) % 360) }
+                reRenderFrame(refreshThumbs = true)
+                return@launch
+            }
+            val rotated = withContext(Dispatchers.IO) { rotateBaked(cur, degrees) }
+            // 烘焙期间新选图可能已替换原图：丢弃本次结果，不能用旧图覆盖新图
+            if (_uiState.value.originalBitmap !== cur) {
+                rotated?.recycle()
+                return@launch
+            }
             // 旋转失败时回退旧方案：仅累加角度，由渲染端逐次旋转
             if (rotated == null) {
                 _uiState.update { it.copy(rotation = (it.rotation + 90) % 360, totalRotation = (it.totalRotation + 90) % 360) }
@@ -377,6 +457,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
 
     /** 选择日期文案配置：切换后立即用该配置的文案重新渲染 */
     fun onCaptionPresetSelected(index: Int) {
+        if (index !in _uiState.value.captionPresets.indices) return  // 防御越界下标
         if (_uiState.value.captionPresetIndex == index) return  // 重复选择当前配置不处理
         AppPrefs.saveDayCountActive(getApplication(), index)  // 持久化选中项
         _uiState.update { it.copy(captionPresetIndex = index) }  // 更新选中配置
@@ -395,6 +476,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     /** 当前配置的文案模板输入：立即持久化，停止输入 500ms 后再重新渲染 */
     fun onDayCountTextChanged(text: String) {
         val index = _uiState.value.captionPresetIndex  // 当前选中的配置序号
+        if (_uiState.value.captionPresets[index].text == text) return  // 文本未变化不写盘（与文件名前缀输入同一套纪律）
         AppPrefs.saveDayCountText(getApplication(), index, text)  // 模板持久化到当前配置
         updateActivePreset { it.copy(text = text) }  // 更新界面状态
         inputDebounceJob?.cancel()  // 取消上一次防抖任务
@@ -528,15 +610,20 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                 return@launch
             }
             // 校验通过后提交：删除旧字体并把临时文件转为正式文件
-            val imported = FontManager.commitFont(app, pending)
+            // 提交涉及目录清理/重命名等磁盘 IO，与偏好落盘一起放 IO 线程
+            val imported = withContext(Dispatchers.IO) {
+                FontManager.commitFont(app, pending).also {
+                    if (it != null) {
+                        AppPrefs.saveFontPath(app, it.path)
+                        AppPrefs.saveFontName(app, it.displayName)
+                    }
+                }
+            }
             if (imported == null) {
                 FontManager.discardFont(pending)  // 提交失败时清理临时文件
                 _uiState.update { it.copy(isLoading = false, messageResId = R.string.font_import_failed) }
                 return@launch
             }
-            // 持久化字体路径与展示名称
-            AppPrefs.saveFontPath(app, imported.path)
-            AppPrefs.saveFontName(app, imported.displayName)
             // 字形覆盖探测：缺字时系统会逐字回退成系统字体，主动提示避免用户以为字体没生效
             // 只查当前会画出来的文字：固定数字符号 + 自定义水印 + 日期文案
             val probeText = _uiState.value.let { it.customWatermark + (it.captionPreview ?: "") }
@@ -565,7 +652,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         AppPrefs.saveFontName(app, null)  // 清除名称记录
         _uiState.update { it.copy(customFontPath = null, customFontName = null) }  // 更新界面状态
         // 删除磁盘上的字体文件，避免占用空间
-        viewModelScope.launch(Dispatchers.IO) { FontManager.deleteFont(path) }
+        viewModelScope.launch(Dispatchers.IO) { FontManager.deleteFont(app, path) }
         reRenderFrame()  // 字体变化后重新合成
     }
 
@@ -575,6 +662,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
      * 解码或合成失败（内存不足等）时自动回退为当前预览图，保证保存总能完成
      */
     fun save() {
+        if (saveJob?.isActive == true) return  // 上一次导出未结束：忽略重入，避免两次导出互踩同一张预览图
         val state = _uiState.value
         val preview = state.frameBitmap ?: return
         if (preview.isRecycled) return  // 极端时序下位图已被回收，直接忽略本次保存
@@ -582,63 +670,66 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         val treeUri = state.saveTreeUri  // 自定义目录，为 null 时保存到系统相册
         val wantFullRes = state.exportFullRes && state.imageUri != null && state.originalBitmap != null
         val app = getApplication<Application>()
-        savingBitmap = preview  // 标记正在导出，期间禁止延迟回收预览图
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true) }
+        exportProtected.add(preview)  // 标记正在导出，期间禁止延迟回收预览图
+        saveJob = viewModelScope.launch(crashGuard) {
+            try {
+                _uiState.update { it.copy(isLoading = true) }
 
-            // 实际写入的位图：默认用预览图；全分辨率导出时替换为临时合成图（保存后立刻回收）
-            var exportBmp = preview
-            var tempExport = false
-            if (wantFullRes) {
-                val uri = state.imageUri!!
-                val full = withContext(Dispatchers.IO) { loadBitmapFromUri(app, uri, EXPORT_TARGET_SIZE, capToTarget = true) }
-                if (full != null) {
-                    // 按当前参数重新合成：水印/文案现场重算，避免与保存瞬间的最新状态不一致；
-                    // 累计旋转角度直接交给渲染端处理（全分辨率下只做一次旋转）
-                    val composed = try {
-                        withContext(Dispatchers.IO) {
-                            createFrame(
-                                source = full,
-                                watermarkLines = resolveWatermark(state.style),
-                                style = state.style,
-                                bgAlpha = state.bgAlpha.toInt(),
-                                mainScale = state.mainScale,
-                                rotation = state.totalRotation,
-                                caption = resolveCaption(),
-                                unifyWatermark = isUnified(state.style),
-                                customTypeface = customTypeface,
-                                watermark = wmStyle()
-                            )
+                // 实际写入的位图：默认用预览图；全分辨率导出时替换为临时合成图（保存后立刻回收）
+                var exportBmp = preview
+                var tempExport = false
+                if (wantFullRes) {
+                    val uri = state.imageUri!!
+                    val full = withContext(Dispatchers.IO) { loadBitmapFromUri(app, uri, EXPORT_TARGET_SIZE, capToTarget = true) }
+                    if (full != null) {
+                        // 按当前参数重新合成：水印/文案现场重算，避免与保存瞬间的最新状态不一致；
+                        // 累计旋转角度直接交给渲染端处理（全分辨率下只做一次旋转）
+                        val composed = try {
+                            withContext(Dispatchers.IO) {
+                                createFrame(
+                                    source = full,
+                                    watermarkLines = resolveWatermark(state.style),
+                                    style = state.style,
+                                    bgAlpha = state.bgAlpha.toInt(),
+                                    mainScale = state.mainScale,
+                                    rotation = state.totalRotation,
+                                    caption = resolveCaption(),
+                                    unifyWatermark = isUnified(state.style),
+                                    customTypeface = customTypeface,
+                                    watermark = wmStyle()
+                                )
+                            }
+                        } catch (e: Throwable) {  // 含 OutOfMemoryError：大图合成失败回退预览图
+                            null
                         }
-                    } catch (e: Throwable) {  // 含 OutOfMemoryError：大图合成失败回退预览图
-                        null
-                    }
-                    full.recycle()
-                    if (composed != null && !composed.isRecycled) {
-                        exportBmp = composed
-                        tempExport = true
+                        full.recycle()
+                        if (composed != null && !composed.isRecycled) {
+                            exportBmp = composed
+                            tempExport = true
+                        }
                     }
                 }
-            }
 
-            val success = withContext(Dispatchers.IO) { saveComposedImage(app, exportBmp, format, treeUri, state.fileNamePrefix) }
+                val success = withContext(Dispatchers.IO) { saveComposedImage(app, exportBmp, format, treeUri, state.fileNamePrefix) }
 
-            // 临时导出图 Compose 从未绘制过，无需延迟直接回收
-            if (tempExport) exportBmp.recycle()
-            // 导出结束解除保护；若预览图已被新渲染替换，补一次延迟回收
-            savingBitmap = null
-            if (_uiState.value.frameBitmap !== preview) scheduleRecycle(preview)
-            _uiState.update {
-                it.copy(
-                    isLoading = false,
-                    // 失败提示区分场景：自定义目录失败需引导用户重新选择
-                    messageResId = when {
-                        success -> R.string.save_success
-                        treeUri != null -> R.string.save_failed_custom
-                        else -> R.string.save_failed
-                    },
-                    messageArgs = if (success) listOf(format.label) else emptyList()  // 成功时提示携带格式名
-                )
+                // 临时导出图 Compose 从未绘制过，无需延迟直接回收
+                if (tempExport) exportBmp.recycle()
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        // 失败提示区分场景：自定义目录失败需引导用户重新选择
+                        messageResId = when {
+                            success -> R.string.save_success
+                            treeUri != null -> R.string.save_failed_custom
+                            else -> R.string.save_failed
+                        },
+                        messageArgs = if (success) listOf(format.label) else emptyList()  // 成功时提示携带格式名
+                    )
+                }
+            } finally {
+                // 导出结束解除保护；若预览图已被新渲染替换，补一次延迟回收
+                exportProtected.remove(preview)
+                if (_uiState.value.frameBitmap !== preview) scheduleRecycle(preview)
             }
         }
     }
@@ -661,13 +752,13 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
      */
     fun openCollageWith(uris: List<Uri>) {
         if (uris.isEmpty()) return  // 没带图就当没这回事，别把用户从当前页面踢走
-        _uiState.update { it.copy(screen = AppScreen.COLLAGE) }  // 直接落到拼图页
-        onCollageLayoutChanged(CollageLayout.NINE)  // 九宫格是格子最多的版式，复用它自己的槽位与回收处理最稳
         val known = _uiState.value.collagePhotos.map { it.uri }.toSet()  // 已经在格子上的图
         val fresh = uris.filterNot { it in known }  // 旋转重建、重复投递都会把同一批 uri 再给一次，别导入两遍
-        if (fresh.isEmpty()) return  // 这批图早就拼好了，只切页就够
+        _uiState.update { it.copy(screen = AppScreen.COLLAGE) }  // 直接落到拼图页
+        if (fresh.isEmpty()) return  // 这批图早就拼好了，只切页就够，别重置用户已选的版式
+        onCollageLayoutChanged(CollageLayout.NINE)  // 九宫格是格子最多的版式，复用它自己的槽位与回收处理最稳
         onCollageImagesPicked(fresh)
-        if (uris.size > COLLAGE_MAX_PHOTOS) {  // 一次分享超过 9 张，多出来的会被丢掉，得说一声
+        if (fresh.size > COLLAGE_MAX_PHOTOS) {  // 按去重后的数量判断，避免把已在格子上的图也算进超量提示
             _uiState.update {
                 it.copy(messageResId = R.string.collage_max_photos, messageArgs = listOf(COLLAGE_MAX_PHOTOS.toString()))
             }
@@ -751,8 +842,13 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     private fun refreshCollageExif() {
         val app = getApplication<Application>()
         val uri = _uiState.value.collagePhotos.minByOrNull { it.slot }?.uri
-        viewModelScope.launch(Dispatchers.IO) {
-            collageExif = if (uri == null) ShotInfo() else readExifInfo(app, uri)
+        collageExifJob?.cancel()  // 只保留最后一次读取，避免并发完成顺序不定把旧主图 EXIF 留在最后
+        collageExifJob = viewModelScope.launch(Dispatchers.IO) {
+            val info = if (uri == null) ShotInfo() else readExifInfo(app, uri)
+            if (!isActive) return@launch
+            // 写回前校验主图没有再次变化，旧结果不得覆盖新结果
+            if (_uiState.value.collagePhotos.minByOrNull { it.slot }?.uri != uri) return@launch
+            collageExif = info
             // EXIF 是普通字段而非状态，读完后计数 +1 让拼图页重新组合，水印行才会换成新主图的内容
             _uiState.update { it.copy(collageExifStamp = it.collageExifStamp + 1) }
         }
@@ -764,7 +860,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
      * 风格、自定义水印、拍摄时间开关、天数文案及其字体格式、统一风格、导入字体因此全部与相框共用一套设置
      * 绘制与保存都调用这里，保证预览和导出一致
      */
-    fun collageWatermark(): CollageWatermark {
+    private fun computeCollageWatermark(): CollageWatermark {
         val state = _uiState.value
         val style = state.style  // 相框页当前风格（背景模糊/白框/暗色/无框）
         val wm = CollageWatermark(
@@ -779,8 +875,9 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
             photoStyle = WatermarkStyle(state.collagePhotoMarkScale, state.collagePhotoMarkInk.color),  // 单图层独立样式
             photoMarks = collagePhotoMarks(style)  // 逐格的单图水印内容
         )
-        // 色带高度按真实文本与字体度量现量，文字越少照片能占的高度越大（角锚时为 0）
-        return wm.copy(band = collageWatermarkBand(state.collageRatio, wm))
+        // 色带高度按真实文本与字体度量现量，文字越少照片能占的高度越大（角锚时为 0）；
+        // 文字顶破色带上限时逐档缩小字号，避免压到格子
+        return fitCollageWatermark(state.collageRatio, wm)
     }
 
     /**
@@ -879,8 +976,9 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     fun replaceCollagePhoto(uri: Uri) {
         val slot = _uiState.value.collageSelectedSlot ?: return  // 没选中格子
         val app = getApplication<Application>()
-        collageDecodeJob?.cancel()  // 与批量导入共用取消逻辑，保证只有最后一次结果生效
-        collageDecodeJob = viewModelScope.launch {
+        val previous = replaceJob
+        replaceJob = viewModelScope.launch(crashGuard) {
+            previous?.cancelAndJoin()  // 只保留最后一次替换；与批量导入分 job，互不打断
             restoreJob?.join()  // 等偏好恢复完成，避免按默认字体绘制水印
             _uiState.update { it.copy(isLoading = true) }
             val decoded = withContext(Dispatchers.IO) {
@@ -888,8 +986,18 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
                     ?: return@withContext null  // 解码失败，保留原图
                 bitmap to readExifInfo(app, uri)  // EXIF 与位图同批读好，回主线程只写一次状态
             }
+            if (!coroutineContext.isActive) {  // 等待期间被新任务取消：回收已解码位图
+                decoded?.first?.recycle()
+                return@launch
+            }
             if (decoded == null) {
                 _uiState.update { it.copy(isLoading = false, messageResId = R.string.load_failed) }
+                return@launch
+            }
+            // 解码期间该格可能已被删除或版式缩小：不把图"复活"进已不存在的格子
+            if (_uiState.value.collagePhotos.none { it.slot == slot }) {
+                decoded.first.recycle()
+                _uiState.update { it.copy(isLoading = false) }
                 return@launch
             }
             setCollagePhoto(slot, uri, decoded.first, decoded.second)
@@ -1082,6 +1190,7 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
      * 单格解码失败时退回该格的预览位图，保证保存总能完成；内存峰值只有「画布 + 当前这一格」
      */
     fun saveCollage() {
+        if (saveJob?.isActive == true) return  // 上一次导出未结束：忽略重入
         val state = _uiState.value
         val photos = state.collagePhotos  // 当前槽位
         if (photos.isEmpty()) return  // 没有图片不保存
@@ -1089,52 +1198,65 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         val format = state.exportFormat  // 导出格式
         val treeUri = state.saveTreeUri  // 自定义目录，null 表示系统相册
         val longSide = state.collageExportSide.longSide  // 本次导出的画布长边档位
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoading = true) }
-            // 保存瞬间取一份水印快照，避免与设置页最新值不一致
-            val wm = collageWatermark()
-            // 色带比例按本次画幅重新量一次：档位换了画布高度，让位的像素数也该跟着变
-            val exportWm = wm.copy(band = collageWatermarkBand(state.collageRatio, wm, longSide))
-            val composed = try {
-                withContext(Dispatchers.IO) {
-                    createCollage(
-                        photos, state.collageLayout, state.collageRatio, state.collagePlate, exportWm,
-                        state.collageGeometry,  // 版面参数与预览同源，导出的留白圆角才和屏幕上看到的一致
-                        longSide,
-                        acquire = { photo, side ->
-                            // 逐张按「这格占多少像素 × 这格放大了几倍」定解码尺寸；已在 IO 线程，走阻塞入口
-                            val hi = loadBitmapFromUriBlocking(
-                                app, photo.uri, side, capToTarget = true,
-                                maxBytes = COLLAGE_EXPORT_DECODE_BYTES
-                            )
-                            // 内存不够时先降预算再解一次（宁可少些细节），彻底解不动才退回这格的预览位图
-                            hi ?: loadBitmapFromUriBlocking(
-                                app, photo.uri, side, capToTarget = true,
-                                maxBytes = COLLAGE_EXPORT_DECODE_BYTES / 4
-                            )
-                        },
-                        release = { it.recycle() }  // 画完这格就回收，下一格才有地方放
+        // 导出期间这些预览位图可能被回退路径绘制：删图/换图/切版式触发的回收一律跳过它们
+        photos.forEach { exportProtected.add(it.bitmap) }
+        saveJob = viewModelScope.launch(crashGuard) {
+            try {
+                _uiState.update { it.copy(isLoading = true) }
+                // 保存瞬间取一份水印快照，避免与设置页最新值不一致
+                val wm = computeCollageWatermark()
+                // 色带比例按本次画幅重新量一次：档位换了画布高度，让位的像素数也该跟着变
+                val exportWm = fitCollageWatermark(state.collageRatio, wm, longSide)
+                val composed = try {
+                    withContext(Dispatchers.IO) {
+                        createCollage(
+                            photos, state.collageLayout, state.collageRatio, state.collagePlate, exportWm,
+                            state.collageGeometry,  // 版面参数与预览同源，导出的留白圆角才和屏幕上看到的一致
+                            longSide,
+                            acquire = { photo, side ->
+                                // 逐张按「这格占多少像素 × 这格放大了几倍」定解码尺寸；已在 IO 线程，走阻塞入口
+                                val hi = loadBitmapFromUriBlocking(
+                                    app, photo.uri, side, capToTarget = true,
+                                    maxBytes = COLLAGE_EXPORT_DECODE_BYTES
+                                )
+                                // 内存不够时先降预算再解一次（宁可少些细节），彻底解不动才退回这格的预览位图
+                                hi ?: loadBitmapFromUriBlocking(
+                                    app, photo.uri, side, capToTarget = true,
+                                    maxBytes = COLLAGE_EXPORT_DECODE_BYTES / 4
+                                )
+                            },
+                            release = { it.recycle() }  // 画完这格就回收，下一格才有地方放
+                        )
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    // 含 OutOfMemoryError 与绘制期异常：报失败而不是让保存把进程顶崩
+                    Log.e("PhotoFrameVM", "拼图导出合成失败", e)
+                    null
+                }
+                if (composed == null) {  // 提示用户降到低一档重来
+                    _uiState.update {
+                        it.copy(isLoading = false, messageResId = R.string.collage_export_oom, messageArgs = emptyList())
+                    }
+                    return@launch
+                }
+                val ok = withContext(Dispatchers.IO) { saveComposedImage(app, composed, format, treeUri, state.fileNamePrefix) }
+                // 逐格临时位图已在合成过程中回收干净，这里只剩合成图；预览位图仍显示在界面上，不能在这里回收
+                composed.recycle()
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        messageResId = if (ok) R.string.save_success else R.string.save_failed,
+                        messageArgs = if (ok) listOf(format.label) else emptyList()  // 与 save() 一致：失败不带格式参数
                     )
                 }
-            } catch (e: OutOfMemoryError) {
-                // 高档位的导出画布本身就有几十 MB，手机上未必腾得出来；报失败而不是让保存把进程顶崩
-                null
-            }
-            if (composed == null) {  // 提示用户降到低一档重来
-                _uiState.update {
-                    it.copy(isLoading = false, messageResId = R.string.collage_export_oom, messageArgs = emptyList())
+            } finally {
+                // 解除保护；导出期间被移出格子的预览位图在这里补一次延迟回收
+                photos.forEach { p ->
+                    exportProtected.remove(p.bitmap)
+                    if (_uiState.value.collagePhotos.none { it.bitmap === p.bitmap }) scheduleRecycle(p.bitmap)
                 }
-                return@launch
-            }
-            val ok = withContext(Dispatchers.IO) { saveComposedImage(app, composed, format, treeUri, state.fileNamePrefix) }
-            // 逐格临时位图已在合成过程中回收干净，这里只剩合成图；预览位图仍显示在界面上，不能在这里回收
-            composed.recycle()
-            _uiState.update {
-                it.copy(
-                    isLoading = false,
-                    messageResId = if (ok) R.string.save_success else R.string.save_failed,
-                    messageArgs = listOf(format.label)
-                )
             }
         }
     }
@@ -1197,8 +1319,17 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     // refreshThumbs=false 时跳过风格缩略图重算（仅切换风格时传入，缩略图不依赖选中风格）
     private suspend fun composeAndShow(b: Bitmap, wmLines: List<String>, caption: CaptionLine?, unifyWatermark: Boolean, customTypeface: Typeface?, refreshThumbs: Boolean) {
         val state = _uiState.value
-        val composed = withContext(Dispatchers.IO) {
-            createFrame(b, wmLines, state.style, state.bgAlpha.toInt(), state.mainScale, state.rotation, caption, unifyWatermark, customTypeface, wmStyle())
+        val composed = try {
+            withContext(Dispatchers.IO) {
+                createFrame(b, wmLines, state.style, state.bgAlpha.toInt(), state.mainScale, state.rotation, caption, unifyWatermark, customTypeface, wmStyle())
+            }
+        } catch (e: CancellationException) {
+            throw e  // 取消属于正常流程控制，继续向上抛
+        } catch (e: Throwable) {
+            // 内存不足等：保留旧图并提示，最高频的预览路径不能把进程顶崩
+            Log.e("PhotoFrameVM", "预览合成失败", e)
+            _uiState.update { it.copy(messageResId = R.string.render_failed, messageArgs = emptyList()) }
+            return
         }
         // 已被更新的渲染任务取消时，丢弃本次结果，避免旧结果覆盖新结果
         if (!coroutineContext.isActive) {
@@ -1225,26 +1356,34 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
         // 日期文案与风格无关，先算一次供所有缩略图复用（含字体格式）
         val caption = resolveCaption()
         val dayCaption = caption?.text
-        val thumbs = withContext(Dispatchers.IO) {
-            FrameStyle.entries.map { style ->
-                // 每种风格的水印文本不同，需各自拼装
-                val lines = buildWatermarkLines(exifInfo, style, state.customWatermark, state.showShotTime, dayCaption)
-                StyleThumb(
-                    style = style,  // 风格标识
-                    bitmap = createStyleThumb(  // 小尺寸成图
-                        b,
-                        style,
-                        lines,
-                        state.bgAlpha.toInt(),
-                        state.mainScale,
-                        state.rotation,
-                        caption,  // 日期文案字体格式
-                        isUnified(style),  // 该风格是否启用统一水印风格
-                        customTypeface,  // 已导入字体
-                        watermark = wmStyle()  // 水印字号倍数与墨色
+        val thumbs = try {
+            withContext(Dispatchers.IO) {
+                FrameStyle.entries.map { style ->
+                    // 每种风格的水印文本不同，需各自拼装
+                    val lines = buildWatermarkLines(exifInfo, style, state.customWatermark, state.showShotTime, dayCaption)
+                    StyleThumb(
+                        style = style,  // 风格标识
+                        bitmap = createStyleThumb(  // 小尺寸成图
+                            b,
+                            style,
+                            lines,
+                            state.bgAlpha.toInt(),
+                            state.mainScale,
+                            state.rotation,
+                            caption,  // 日期文案字体格式
+                            isUnified(style),  // 该风格是否启用统一水印风格
+                            customTypeface,  // 已导入字体
+                            watermark = wmStyle()  // 水印字号倍数与墨色
+                        )
                     )
-                )
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            // 缩略图失败不影响主图：保留旧预览条，不额外弹提示
+            Log.e("PhotoFrameVM", "风格缩略图生成失败", e)
+            return
         }
         // 任务被取消时丢弃结果并回收，避免新任务的缩略图被旧结果覆盖
         if (!coroutineContext.isActive) {
@@ -1268,22 +1407,25 @@ class PhotoFrameViewModel(application: Application) : AndroidViewModel(applicati
     // 正在保存的位图跳过回收，压缩写入完成后由 save() 统一处理
     private fun scheduleRecycle(bitmap: Bitmap?) {
         if (bitmap == null || bitmap.isRecycled) return
-        if (bitmap === savingBitmap) return
+        if (bitmap in exportProtected) return
         viewModelScope.launch {
             delay(RECYCLE_DELAY_MS)
             // 等待期间用户可能点了保存，回收前再次确认未被导出引用
-            if (bitmap === savingBitmap) return@launch
+            if (bitmap in exportProtected) return@launch
             bitmap.recycle()
         }
     }
 
     override fun onCleared() {
         super.onCleared()
-        // ViewModel 销毁时释放位图内存（正在导出的位图由 save() 协程结束时回收，
-        // 且 viewModelScope 已取消，不会执行到那里——此场景下随进程/GC 正常释放）
-        _uiState.value.originalBitmap?.recycle()
-        if (savingBitmap !== _uiState.value.frameBitmap) _uiState.value.frameBitmap?.recycle()
-        _uiState.value.styleThumbs.forEach { it.bitmap.recycle() }  // 释放各风格缩略图
-        _uiState.value.collagePhotos.forEach { it.bitmap.recycle() }  // 释放拼图各槽位的预览位图
+        // ViewModel 销毁时释放位图内存；正在被导出引用的位图跳过——
+        // 阻塞中的导出 IO 不会被 scope 取消立即打断，回收它们会让导出线程画到已回收位图。
+        // 受保护位图在导出线程用完后随 GC 正常释放（Android 8+ 位图内存由 GC 管理）
+        val state = _uiState.value
+        listOfNotNull(state.originalBitmap, state.frameBitmap).forEach {
+            if (it !in exportProtected) it.recycle()
+        }
+        state.styleThumbs.forEach { if (it.bitmap !in exportProtected) it.bitmap.recycle() }
+        state.collagePhotos.forEach { if (it.bitmap !in exportProtected) it.bitmap.recycle() }
     }
 }

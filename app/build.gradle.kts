@@ -1,8 +1,18 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
 }
 
+// Release 签名配置：从仓库根目录 keystore.properties 读取（该文件不入库，模板见 keystore.properties.example）。
+// 未配置时 release 保持未签名（与旧行为一致），上架/分发前补齐该文件即可
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("keystore.properties")
+    if (f.exists()) FileInputStream(f).use { load(it) }
+}
+val hasKeystore = keystoreProps.getProperty("storeFile") != null
 
 android {
     namespace = "com.hongwu.light"
@@ -22,13 +32,30 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (hasKeystore) {
+            create("release") {
+                storeFile = file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
     buildTypes {
         release {
             // 开启 R8 代码混淆/剥离与资源压缩（AGP 9.3 新 DSL），显著缩小包体
             optimization {
                 enable = true
             }
+            if (hasKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
+    }
+    lint {
+        checkReleaseBuilds = true
+        abortOnError = false  // TODO: 清完存量 lint 问题后收紧为 true
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_11
@@ -41,6 +68,8 @@ android {
 
 dependencies {
     implementation(platform(libs.androidx.compose.bom))
+    // 显式声明协程：代码直接使用 Dispatchers/withContext/viewModelScope，不再依赖 lifecycle 传递引入
+    implementation(libs.kotlinx.coroutines.android)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.foundation)
     implementation(libs.androidx.compose.material3)

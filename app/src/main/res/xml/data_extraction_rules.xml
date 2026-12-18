@@ -5,15 +5,10 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <!-- 导入字体可能有几十 MB 且涉及版权，不参与云备份 -->
+        <exclude domain="file" path="fonts"/>
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="file" path="fonts"/>
     </device-transfer>
-    -->
 </data-extraction-rules>

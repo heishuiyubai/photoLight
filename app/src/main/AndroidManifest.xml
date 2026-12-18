@@ -30,9 +30,8 @@
 
                 <category android:name="android.intent.category.DEFAULT" />
 
-                <!-- 仅接收本地图片，解码依赖 ContentResolver，不含 http/https -->
+                <!-- 仅接收 content:// 本地图片：file:// 有 intent 重定向读私有文件的风险，现代图库/分享一律 content:// -->
                 <data android:scheme="content" />
-                <data android:scheme="file" />
                 <data android:mimeType="image/*" />
             </intent-filter>
 

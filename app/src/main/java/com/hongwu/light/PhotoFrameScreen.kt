@@ -98,26 +98,22 @@ import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PhotoFrameApp(incomingUris: List<Uri> = emptyList(), viewModel: PhotoFrameViewModel = viewModel()) {
+fun PhotoFrameApp(
+    incoming: IncomingImages? = null,
+    onIncomingConsumed: () -> Unit = {},
+    viewModel: PhotoFrameViewModel = viewModel()
+) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsState()
 
     // 外部"打开方式/分享"带图进来时，直接走与应用内选图完全相同的流程
     // 一张仍是相框页（与旧版逐次一致），多张才交给九宫格拼图
-    LaunchedEffect(incomingUris) {
-        when {
-            incomingUris.isEmpty() -> Unit  // 没有外部图片，什么都不做
-            incomingUris.size == 1 -> viewModel.onImagePicked(incomingUris.first())
-            else -> viewModel.openCollageWith(incomingUris)
-        }
+    // 一次性消费：处理完即清空；旋转重建的重放由 ViewModel 按内容去重，不会覆盖用户已另选的图
+    LaunchedEffect(incoming) {
+        val event = incoming ?: return@LaunchedEffect
+        viewModel.consumeIncoming(event.uris, event.replay)
+        onIncomingConsumed()
     }
-
-    // 平滑缩放动画：拖动过程中实时响应，松手后再渲染实际 Bitmap
-    val animatedScale by animateFloatAsState(
-        targetValue = uiState.mainScale,
-        animationSpec = tween(durationMillis = 200),
-        label = "scaleAnimation"
-    )
 
     // 提示消息（保存成功/失败、图片加载失败），成功消息带格式参数（PNG/JPG）
     uiState.messageResId?.let { resId ->
@@ -266,11 +262,12 @@ fun PhotoFrameApp(incomingUris: List<Uri> = emptyList(), viewModel: PhotoFrameVi
             // 保存按钮：拼图页保存拼图，相框页保存单图相框
             if (onCollageScreen && uiState.collagePhotos.isNotEmpty() && !uiState.isLoading) {
                 FloatingActionButton(onClick = viewModel::saveCollage) {
-                    Text(stringResource(R.string.action_save), fontSize = 14.sp, color = Color.White)
+                    // 不硬编码白字：浅色/动态色主题下 FAB 容器是淡色，用默认 contentColor 保证对比度
+                    Text(stringResource(R.string.action_save), fontSize = 14.sp)
                 }
             } else if (onFrameScreen && uiState.originalBitmap != null && !uiState.isLoading) {
                 FloatingActionButton(onClick = viewModel::save) {
-                    Text(stringResource(R.string.action_save), fontSize = 14.sp, color = Color.White)
+                    Text(stringResource(R.string.action_save), fontSize = 14.sp)
                 }
             }
         }
@@ -299,7 +296,6 @@ fun PhotoFrameApp(incomingUris: List<Uri> = emptyList(), viewModel: PhotoFrameVi
                 )
                 AppScreen.FRAME -> FrameContent(
                     uiState = uiState,
-                    animatedScale = animatedScale,
                     launchPicker = launchPicker,
                     openCollage = viewModel::openCollage,
                     viewModel = viewModel,
@@ -431,8 +427,9 @@ private fun CollageContent(
     val filled = photos.map { it.slot } // 已放入图片的槽位
     val selectedSlot = uiState.collageSelectedSlot?.takeIf { it in filled }  // 选中槽位（失效当未选中）
     val selectionColor = MaterialTheme.colorScheme.primary.toArgb()  // 选中框颜色
-    // 水印快照在组合期取：风格、自定义水印、天数文案、拍摄时间、统一风格、字体任何一项变化都会重算并触发重绘
-    val wm = viewModel.collageWatermark()
+    // 水印是 ViewModel 的派生状态：只在水印相关输入变化时重算（含文本度量），
+    // 手势帧只改 zoom/pan，不再逐帧触发全量度量与 Map 重建
+    val wm by viewModel.collageWatermark.collectAsState()
     // 配置抽屉的开关：纯界面状态，不进业务状态也不持久化
     var showConfig by rememberSaveable { mutableStateOf(false) }
 
@@ -829,28 +826,44 @@ private fun CollageConfigSheet(
 
             if (plateExpanded) {
                 Spacer(modifier = Modifier.height(8.dp))
-                // 自定义取色：滑杆位置由当前色反推，先在色板点一档再拖也能接得上
-                val hsv = collageColorToHsv(uiState.collagePlate.color)
+                // 自定义取色：拖动期间以本地 HSV 为真值，不再从量化后的颜色逐帧反推——
+                // 反推在饱和/明度为 0 时会丢色相（滑杆拖了没反应），还有精度往返抖动
+                var hsv by rememberSaveable { mutableStateOf(collageColorToHsv(uiState.collagePlate.color)) }
+                // 外部改色（点色板档位）时同步一次本地 HSV；拖动引起的改色与本地合成一致，不会触发回写
+                LaunchedEffect(uiState.collagePlate.color) {
+                    if (collagePlateColor(hsv[0], hsv[1], hsv[2]) != uiState.collagePlate.color) {
+                        hsv = collageColorToHsv(uiState.collagePlate.color)
+                    }
+                }
                 PlateColorSlider(
                     labelRes = R.string.label_collage_hue,
                     value = hsv[0],
                     valueRange = 0f..360f,
                     valueText = "${hsv[0].roundToInt()}°",
-                    onValueChange = { viewModel.onCollagePlateColorChanged(collagePlateColor(it, hsv[1], hsv[2])) }
+                    onValueChange = {
+                        hsv = floatArrayOf(it, hsv[1], hsv[2])
+                        viewModel.onCollagePlateColorChanged(collagePlateColor(it, hsv[1], hsv[2]))
+                    }
                 )
                 PlateColorSlider(
                     labelRes = R.string.label_collage_sat,
                     value = hsv[1],
                     valueRange = 0f..1f,
                     valueText = "${(hsv[1] * 100).roundToInt()}%",
-                    onValueChange = { viewModel.onCollagePlateColorChanged(collagePlateColor(hsv[0], it, hsv[2])) }
+                    onValueChange = {
+                        hsv = floatArrayOf(hsv[0], it, hsv[2])
+                        viewModel.onCollagePlateColorChanged(collagePlateColor(hsv[0], it, hsv[2]))
+                    }
                 )
                 PlateColorSlider(
                     labelRes = R.string.label_collage_value,
                     value = hsv[2],
                     valueRange = 0f..1f,
                     valueText = "${(hsv[2] * 100).roundToInt()}%",
-                    onValueChange = { viewModel.onCollagePlateColorChanged(collagePlateColor(hsv[0], hsv[1], it)) }
+                    onValueChange = {
+                        hsv = floatArrayOf(hsv[0], hsv[1], it)
+                        viewModel.onCollagePlateColorChanged(collagePlateColor(hsv[0], hsv[1], it))
+                    }
                 )
             }
 
@@ -1105,12 +1118,17 @@ private fun PlateColorSlider(
 @Composable
 private fun FrameContent(
     uiState: FrameUiState,
-    animatedScale: Float,
     launchPicker: () -> Unit,
     openCollage: () -> Unit,
     viewModel: PhotoFrameViewModel,
     modifier: Modifier = Modifier
 ) {
+    // 平滑缩放动画：只有相框页需要，放在这里，设置页/拼图页不再空转
+    val animatedScale by animateFloatAsState(
+        targetValue = uiState.mainScale,
+        animationSpec = tween(durationMillis = 200),
+        label = "scaleAnimation"
+    )
     Column(modifier = modifier) {
         // 图片预览区域
         Box(
@@ -1134,8 +1152,10 @@ private fun FrameContent(
                 }
                 // 状态 2: 合成完毕，显示图片
                 frame != null -> {
+                    // remember 包装：避免每次重组都新建 ImageBitmap 包装对象，破坏 Image 的跳过比较
+                    val frameImage = remember(frame) { frame.asImageBitmap() }
                     Image(
-                        bitmap = frame.asImageBitmap(),
+                        bitmap = frameImage,
                         contentDescription = stringResource(R.string.frame_preview_desc),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1145,6 +1165,11 @@ private fun FrameContent(
                                 if (uiState.style == FrameStyle.GRADIENT) {
                                     scaleX = animatedScale / uiState.renderedScale
                                     scaleY = animatedScale / uiState.renderedScale
+                                } else {
+                                    // graphicsLayer 属性跨 block 调用持久保留：离开 GRADIENT 必须显式复位，
+                                    // 否则残留的缩放比会让预览永久小于导出成图
+                                    scaleX = 1f
+                                    scaleY = 1f
                                 }
                             },
                         contentScale = ContentScale.Fit
@@ -1189,9 +1214,10 @@ private fun FrameContent(
                             .clickable { viewModel.onStyleChanged(style) }  // 点击切换风格
                     ) {
                         if (thumb != null && !thumb.bitmap.isRecycled) {
+                            val thumbImage = remember(thumb.bitmap) { thumb.bitmap.asImageBitmap() }
                             // 白底承载缩略图，避免白色展框缩略图与主题背景融为一体
                             Image(
-                                bitmap = thumb.bitmap.asImageBitmap(),
+                                bitmap = thumbImage,
                                 contentDescription = style.label,
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -1393,7 +1419,7 @@ private fun SettingsContent(
 @Composable
 private fun WatermarkSettingsSection(uiState: FrameUiState, viewModel: PhotoFrameViewModel) {
     // 日期选择弹窗开关
-    var showDatePicker by remember { mutableStateOf(false) }
+    var showDatePicker by rememberSaveable { mutableStateOf(false) }
     // 当前选中的日期文案配置：下方所有编辑项都作用于它
     val captionPreset = uiState.captionPresets[uiState.captionPresetIndex]
     // 起始日期展示文本：未设置时显示占位提示
